@@ -6,6 +6,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 
@@ -15,15 +17,32 @@ import java.util.Map;
 import java.util.UUID;
 
 @Configuration
-@Profile({"local", "test"})  // Strictly isolated to local development and automated test suites // CRITICAL: This ensures this mock never accidentally deploys to production
+@Profile("(local | test) & !prod")
 public class LocalSecurityMockConfig {
 
     private static final Logger log = LoggerFactory.getLogger(LocalSecurityMockConfig.class);
     private static final String DEFAULT_TEST_SUBJECT = "local-admin-tester";
+    private static final int MAX_MOCK_SUBJECT_LENGTH = 128;
+
+    private final Environment environment;
+
+    public LocalSecurityMockConfig(Environment environment) {
+        this.environment = environment;
+    }
 
     @PostConstruct
-    void logSecurityWarning() {
-        log.warn("⚠️ [LOCAL SECURITY MOCK ACTIVE] Cryptographic JWT signature verification is bypassed. DO NOT use in production.");
+    void guardAgainstProdActivation() {
+        if (environment.acceptsProfiles(Profiles.of("prod"))) {
+            throw new IllegalStateException("CRITICAL: LocalSecurityMockConfig cannot run with the prod profile active.");
+        }
+        String liveIssuer = environment.getProperty("JWT_ISSUER_URI");
+        if (liveIssuer != null && !liveIssuer.isBlank()
+                && !liveIssuer.contains("your-tenant")
+                && !environment.acceptsProfiles(Profiles.of("test"))) {
+            throw new IllegalStateException(
+                    "CRITICAL: LocalSecurityMockConfig refused to boot because a live JWT_ISSUER_URI is configured.");
+        }
+        log.warn("[LOCAL SECURITY MOCK ACTIVE] Cryptographic JWT signature verification is bypassed. DO NOT use in production.");
     }
 
     /**
@@ -34,19 +53,18 @@ public class LocalSecurityMockConfig {
     
     // Step #1: mvn spring-boot:run -Dspring-boot.run.profiles=local
     // Step #2: curl -X GET http://localhost:8080/api/vectors/math -H "Authorization: Bearer literally-anything-i-want"
-
-    /**
-     * High-speed local JwtDecoder stub.
-     * - Defaults 'sub' to "local-admin-tester".
-     * - Supports RFC 6750-compliant multi-user testing via "Bearer user.<subject>" (e.g., "Bearer user.alice").
-     */
     @Bean
     public JwtDecoder localJwtDecoder() {
         return token -> {
             var now = Instant.now();
             String subject = DEFAULT_TEST_SUBJECT;
             if (token != null && (token.startsWith("user.") || token.startsWith("user:"))) {
-                subject = token.substring(5);
+                String candidate = token.substring(5).trim();
+                if (!candidate.isEmpty()) {
+                    subject = candidate.length() > MAX_MOCK_SUBJECT_LENGTH
+                            ? candidate.substring(0, MAX_MOCK_SUBJECT_LENGTH)
+                            : candidate;
+                }
             }
 
             return new Jwt(
@@ -59,6 +77,7 @@ public class LocalSecurityMockConfig {
                             "scope", "read write",
                             "roles", List.of("ROLE_ADMIN", "ROLE_USER"),
                             "iss", "https://local.lyriastudio.ai/",
+                            "aud", List.of("https://api.lyriastudio.ai"),
                             "jti", UUID.randomUUID().toString()
                     )
             );

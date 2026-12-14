@@ -15,31 +15,22 @@ import java.time.Instant;
 @RestController
 public class FallbackController {
 
-    // @RequestMapping("/fallback")
-    // public ResponseEntity<Map<String, Object>> serviceFallback() {
-    //     Map<String, Object> response = new HashMap<>();
-    //     response.put("error", "Service Unavailable");
-    //     response.put("message", "The AI generation service is experiencing heavy traffic and is temporarily unavailable to serve your request. Please try again in a few moments.");
-    //     response.put("status", 503);
-        
-    //     // Return a graceful 503 so the frontend knows to display a "Try again later" UI
-    //     return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(response);
-    // }
+    private static final URI FALLBACK_URI = URI.create("/fallback");
 
     @RequestMapping("/fallback")
     public ResponseEntity<ProblemDetail> serviceFallback(HttpServletRequest request) {
         Object forwardedUri = request.getAttribute(RequestDispatcher.FORWARD_REQUEST_URI);
-        String instanceUri = (forwardedUri instanceof String path && !path.isBlank())
-                ? path
-                : request.getRequestURI();
+        if (!(forwardedUri instanceof String path) || path.isBlank()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).build();
+        }
 
-        // RFC 9457 Standard ProblemDetail (Zero-overhead, strongly-typed error contract)
+        // RFC 9457 Standard ProblemDetail (strongly-typed error contract)
         var problem = ProblemDetail.forStatusAndDetail(
                 HttpStatus.SERVICE_UNAVAILABLE,
                 "The AI generation service is experiencing heavy traffic and is temporarily unavailable. Please retry shortly."
         );
         problem.setTitle("Service Unavailable");
-        problem.setInstance(URI.create(instanceUri));
+        problem.setInstance(safeUri(path));
         problem.setProperty("timestamp", Instant.now());
         problem.setProperty("retryAfterSeconds", 20);
 
@@ -47,5 +38,13 @@ public class FallbackController {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .header("Retry-After", "20")
                 .body(problem);
+    }
+
+    private static URI safeUri(String rawPath) {
+        try {
+            return URI.create(rawPath);
+        } catch (IllegalArgumentException ex) {
+            return FALLBACK_URI;
+        }
     }
 }

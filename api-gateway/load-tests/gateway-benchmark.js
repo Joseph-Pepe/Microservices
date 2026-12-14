@@ -8,17 +8,22 @@ const BASE_URL = __ENV.GATEWAY_URL || 'http://localhost:8080';
 const TOKEN_PREFIX = __ENV.TOKEN_PREFIX || 'user.k6-load-';
 const STATIC_BEARER_TOKEN = __ENV.BEARER_TOKEN || '';
 const ENABLE_SSE_SCENARIO = (__ENV.ENABLE_SSE_SCENARIO || 'false').toLowerCase() === 'true';
+const EXPECT_DEBUG_HEADERS = (__ENV.EXPECT_DEBUG_HEADERS || 'false').toLowerCase() === 'true';
 const SSE_PATH = __ENV.SSE_PATH || '/api/vectors/stream/chat';
 
 const ok200 = new Counter('gateway_ok_200');
 const rateLimited429 = new Counter('gateway_rate_limited_429');
 const loadShed503 = new Counter('gateway_load_shed_503');
+const burstAllowed200 = new Counter('gateway_burst_allowed_200');
+const burstBlocked429 = new Counter('gateway_burst_blocked_429');
 const unexpectedErrors = new Rate('gateway_unexpected_errors');
 const proxyLatencyMs = new Trend('gateway_proxy_latency_ms', true);
+const sseTtfbMs = new Trend('gateway_sse_ttfb_ms', true);
 
 export const options = {
+  summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'p(99.9)', 'max'],
   scenarios: {
-    // 1. Steady + ramping end-to-end authenticated proxy traffic across distinct user buckets
+    // 1. Steady + ramping end-to-end authenticated proxy traffic (arrival-rate avoids coordinated omission)
     authenticated_proxy_ramp: {
       executor: 'ramping-arrival-rate',
       startRate: 20,
@@ -34,16 +39,16 @@ export const options = {
       exec: 'authenticatedVectorProxy',
     },
 
-    // 2. Single-user burst proving atomic Valkey GCRA enforces 10/30s ceiling under concurrency
+    // 2. True concurrent 20-VU burst racing simultaneously against a single 10-req/30s GCRA bucket
     single_user_quota_burst: {
-      executor: 'per-vu-iterations',
-      vus: 1,
+      executor: 'shared-iterations',
+      vus: 20,
       iterations: 20,
       startTime: '5s',
       exec: 'rateLimitBurstProbe',
     },
 
-    // 3. Optional long-lived AI SSE concurrency stress (enable when streaming backend is running)
+    // 3. Optional long-lived AI SSE concurrency stress (tracks TTFB independent of full stream duration)
     ...(ENABLE_SSE_SCENARIO
       ? {
           ai_sse_concurrency: {
@@ -57,7 +62,10 @@ export const options = {
   },
   thresholds: {
     gateway_unexpected_errors: ['rate<0.01'],
-    gateway_proxy_latency_ms: ['p(95)<200', 'p(99)<500'],
+    gateway_proxy_latency_ms: ['p(95)<200', 'p(99)<500', 'p(99.9)<1000'],
+    gateway_burst_allowed_200: ['count==10'],
+    gateway_burst_blocked_429: ['count==10'],
+    ...(ENABLE_SSE_SCENARIO ? { gateway_sse_ttfb_ms: ['p(95)<500', 'p(99)<1500'] } : {}),
   },
 };
 
@@ -72,9 +80,8 @@ function authHeaders(subjectSuffix) {
 }
 
 export function authenticatedVectorProxy() {
-  // Spread VUs across enough user buckets (mod 1000) to exercise real JWT + Redis + Postgres path
-  // without artificially tripping the 10 req/30s per-user quota on steady load.
-  const bucketId = `${__VU}-${__ITER % 100}`;
+  // Cap synthetic user cardinality to <= 5,000 so Valkey failover tests stay cleanly inside the 10k fallback cap
+  const bucketId = `u-${((__VU - 1) * 10 + (__ITER % 10)) % 5000}`;
   const payload = JSON.stringify({ x: 3.0, y: 4.0, z: 12.0 });
 
   const res = http.post(`${BASE_URL}/api/vectors/calculateMagnitude`, payload, {
@@ -97,12 +104,16 @@ export function authenticatedVectorProxy() {
     unexpectedErrors.add(1);
   }
 
-  check(res, {
+  const checks = {
     'valid proxy or protective status (200/429/503)': (r) =>
       r.status === 200 || r.status === 429 || r.status === 503,
-    'concurrency headers emitted': (r) =>
-      r.status === 429 || (r.headers['X-Concurrency-Limit'] !== undefined && r.headers['X-Concurrency-Inflight'] !== undefined),
-  });
+  };
+  if (EXPECT_DEBUG_HEADERS) {
+    checks['concurrency debug headers emitted'] = (r) =>
+      r.status === 429 ||
+      (r.headers['X-Concurrency-Limit'] !== undefined && r.headers['X-Concurrency-Inflight'] !== undefined);
+  }
+  check(res, checks);
 }
 
 export function rateLimitBurstProbe() {
@@ -116,16 +127,16 @@ export function rateLimitBurstProbe() {
     tags: { scenario: 'rate_limit_burst' },
   });
 
-  if (__ITER < 10) {
+  if (res.status === 200) {
+    burstAllowed200.add(1);
+  } else if (res.status === 429) {
+    burstBlocked429.add(1);
     check(res, {
-      'first 10 burst requests allowed (200)': (r) => r.status === 200,
-    });
-  } else {
-    check(res, {
-      'excess burst rejected (429)': (r) => r.status === 429,
       '429 includes Retry-After & X-RateLimit-Remaining=0': (r) =>
         r.headers['Retry-After'] !== undefined && r.headers['X-RateLimit-Remaining'] === '0',
     });
+  } else {
+    unexpectedErrors.add(1);
   }
 }
 
@@ -135,6 +146,8 @@ export function sseStreamingCheck() {
     timeout: '65s',
     tags: { scenario: 'sse_stream' },
   });
+
+  sseTtfbMs.add(res.timings.waiting);
 
   check(res, {
     'SSE stream completed or cleanly shed (200/503)': (r) => r.status === 200 || r.status === 503,

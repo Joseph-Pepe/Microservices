@@ -18,8 +18,10 @@ import org.springframework.boot.webtestclient.autoconfigure.AutoConfigureWebTest
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -60,29 +62,48 @@ import static org.mockito.Mockito.verify;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureWebTestClient
-@ActiveProfiles("local") // 1. CRITICAL: Boots local profile to enable LocalSecurityMockConfig!
+@ActiveProfiles("local") // Boots local profile to enable LocalSecurityMockConfig!
 class GatewaySecurityAndRateLimitTests {
 
     private static final String TEST_SECRET = "dev-only-internal-auth-hmac-secret-key-change-in-prod-32bytes!";
     private static final InternalAuthTokenService DOWNSTREAM_VERIFIER =
-            new InternalAuthTokenService(TEST_SECRET, "api-gateway", 30, 5, null);
+            new InternalAuthTokenService(TEST_SECRET, "api-gateway", 15, 5, testEnv());
 
     private static HttpServer mockBackendServer;
     private static int mockBackendPort;
     private static final AtomicInteger postNoRetryHits = new AtomicInteger(0);
     private static final AtomicInteger getRetryHits = new AtomicInteger(0);
     private static final AtomicInteger slowAiHits = new AtomicInteger(0);
+    private static final AtomicInteger streamBackendHits = new AtomicInteger(0);
+    private static final AtomicInteger magnitudeBackendHits = new AtomicInteger(0);
     private static final AtomicReference<String> lastObservedLegacyHeader = new AtomicReference<>();
     private static final AtomicReference<String> lastObservedInternalAuthHeader = new AtomicReference<>();
+    private static final AtomicReference<String> lastObservedAuthorizationHeader = new AtomicReference<>();
+    private static final AtomicReference<String> lastObservedCookieHeader = new AtomicReference<>();
     private static final AtomicReference<InternalClaims> lastVerifiedClaims = new AtomicReference<>();
+
+    private static boolean localRedisReachable = false;
 
     private static volatile CountDownLatch slowSlotsOccupiedLatch = new CountDownLatch(0);
     private static volatile CountDownLatch releaseSlowRequestsLatch = new CountDownLatch(0);
+
+    private static MockEnvironment testEnv() {
+        var env = new MockEnvironment();
+        env.setActiveProfiles("test");
+        return env;
+    }
 
     @BeforeAll
     static void startMockBackend() throws IOException {
         mockBackendServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockBackendPort = mockBackendServer.getAddress().getPort();
+
+        try (var probe = new java.net.Socket()) {
+            probe.connect(new InetSocketAddress("127.0.0.1", 6379), 100);
+            localRedisReachable = true;
+        } catch (IOException ignored) {
+            localRedisReachable = false;
+        }
 
         mockBackendServer.createContext("/actuator/health", exchange -> {
             byte[] body = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
@@ -102,7 +123,20 @@ class GatewaySecurityAndRateLimitTests {
             exchange.close();
         });
 
+        mockBackendServer.createContext("/api/vectors/stream", exchange -> {
+            streamBackendHits.incrementAndGet();
+            if (!verifyDownstreamInternalAuth(exchange)) {
+                return;
+            }
+            byte[] body = "data: ok\n\n".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+
         mockBackendServer.createContext("/api/vectors/calculateMagnitude", exchange -> {
+            magnitudeBackendHits.incrementAndGet();
             if (!verifyDownstreamInternalAuth(exchange)) {
                 return;
             }
@@ -148,7 +182,6 @@ class GatewaySecurityAndRateLimitTests {
             exchange.close();
         });
 
-        // Immediately close connection without sending HTTP headers -> IOException -> CircuitBreaker fallback
         mockBackendServer.createContext("/api/vectors/trigger-fallback", exchange -> exchange.close());
         mockBackendServer.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         mockBackendServer.start();
@@ -159,6 +192,8 @@ class GatewaySecurityAndRateLimitTests {
         String internalAuth = exchange.getRequestHeaders().getFirst(InternalAuthTokenService.HEADER_NAME);
         lastObservedLegacyHeader.set(legacy);
         lastObservedInternalAuthHeader.set(internalAuth);
+        lastObservedAuthorizationHeader.set(exchange.getRequestHeaders().getFirst(HttpHeaders.AUTHORIZATION));
+        lastObservedCookieHeader.set(exchange.getRequestHeaders().getFirst(HttpHeaders.COOKIE));
 
         if (internalAuth == null || internalAuth.isBlank()) {
             byte[] body = "{\"error\":\"Forbidden\"}".getBytes(StandardCharsets.UTF_8);
@@ -168,7 +203,12 @@ class GatewaySecurityAndRateLimitTests {
             return false;
         }
         try {
-            InternalClaims claims = DOWNSTREAM_VERIFIER.verifyToken(internalAuth);
+            InternalClaims claims = DOWNSTREAM_VERIFIER.verifyToken(
+                    internalAuth,
+                    "vector-service",
+                    exchange.getRequestMethod(),
+                    exchange.getRequestURI().getPath()
+            );
             lastVerifiedClaims.set(claims);
             return true;
         } catch (InternalAuthTokenException e) {
@@ -191,6 +231,7 @@ class GatewaySecurityAndRateLimitTests {
     static void registerDynamicProperties(DynamicPropertyRegistry registry) {
         String mockUri = "http://127.0.0.1:" + mockBackendPort;
         registry.add("spring.cloud.discovery.client.simple.instances.vector-service[0].uri", () -> mockUri);
+        registry.add("spring.data.redis.connect-timeout", () -> "100ms");
         registry.add("spring.cloud.loadbalancer.health-check.initial-delay", () -> "0s");
         registry.add("spring.cloud.loadbalancer.health-check.interval", () -> "5s");
     }
@@ -212,44 +253,51 @@ class GatewaySecurityAndRateLimitTests {
 
     @BeforeEach
     void resetState() {
-        // 1. Clear any Mockito outage stubs from previous tests
+        // Clear any Mockito outage stubs from previous tests
         Mockito.reset(redisTemplate);
         rateLimiterFilter.resetForTesting();
         adaptiveConcurrencyFilter.resetForTesting();
         postNoRetryHits.set(0);
         getRetryHits.set(0);
         slowAiHits.set(0);
+        streamBackendHits.set(0);
+        magnitudeBackendHits.set(0);
         lastObservedLegacyHeader.set(null);
         lastObservedInternalAuthHeader.set(null);
+        lastObservedAuthorizationHeader.set(null);
+        lastObservedCookieHeader.set(null);
         lastVerifiedClaims.set(null);
         slowSlotsOccupiedLatch = new CountDownLatch(0);
         releaseSlowRequestsLatch = new CountDownLatch(0);
 
-        try {
-            // 2. Ensure every test run starts with a clean slate
-            redisTemplate.delete(List.of(
-                    "rate_limit:{user:local-admin-tester}",
-                    "rate_limit:{user:outage-tester}",
-                    "rate_limit:{user:concurrent-burst-tester}",
-                    "rate_limit:{user:half-open-tester}",
-                    "rate_limit:{user:post-no-retry-tester}",
-                    "rate_limit:{user:get-retry-tester}",
-                    "rate_limit:{user:fallback-uri-tester}",
-                    "rate_limit:{user:spoof-tester}",
-                    "rate_limit:{user:concurrency-shed-1}",
-                    "rate_limit:{user:concurrency-shed-2}",
-                    "rate_limit:{user:concurrency-shed-3}",
-                    "rate_limit:{ip:127.0.0.1}",
-                    "rate_limit:{ip:0:0:0:0:0:0:0:1}"
-            ));
-        } catch (Exception ignored) {
-            // Safe when running test suite without a live Valkey/Redis instance
+        if (localRedisReachable) {
+            try {
+                // Ensure every test run starts with a clean slate
+                redisTemplate.delete(List.of(
+                        "rate_limit:{user:local-admin-tester}",
+                        "rate_limit:{user:outage-tester}",
+                        "rate_limit:{user:concurrent-burst-tester}",
+                        "rate_limit:{user:half-open-tester}",
+                        "rate_limit:{user:post-no-retry-tester}",
+                        "rate_limit:{user:get-retry-tester}",
+                        "rate_limit:{user:fallback-uri-tester}",
+                        "rate_limit:{user:spoof-tester}",
+                        "rate_limit:{user:oversized-payload-tester}",
+                        "rate_limit:{user:concurrency-shed-1}",
+                        "rate_limit:{user:concurrency-shed-2}",
+                        "rate_limit:{user:concurrency-shed-3}",
+                        "rate_limit:{ip:127.0.0.1}",
+                        "rate_limit:{ip:0:0:0:0:0:0:0:1}",
+                        "rate_limit:{ip:203.0.113.50}"
+                ));
+            } catch (Exception ignored) {
+                // Safe when running test suite without a live Valkey/Redis instance
+            }
         }
     }
 
     @Test
     void testHackerAttempt_shouldReturn401Unauthorized() {
-        // No Authorization header sent -> should block instantly at the perimeter
         webClient.post().uri("/api/vectors/calculateMagnitude")
                 .exchange()
                 .expectStatus().isUnauthorized();
@@ -265,21 +313,37 @@ class GatewaySecurityAndRateLimitTests {
     }
 
     @Test
+    void testNonPreflightOptionsOnStreamRoute_shouldBeBlockedBeforeProxy() {
+        // C-1 regression: non-CORS OPTIONS /api/vectors/stream/** must never bypass auth/rate-limit or hit backend
+        webClient.options().uri("/api/vectors/stream/chat")
+                .exchange()
+                .expectStatus().isUnauthorized();
+
+        assertThat(streamBackendHits.get()).isZero();
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
-    void testSpoofedInternalHeaders_shouldBeStrippedAndReplacedWithSignedJwt() {
+    void testSpoofedInternalHeadersAndEndUserCredentials_shouldBeStrippedAndReplacedWithBoundSignedJwt() {
         doReturn(9L).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
 
         String spoofedForgedToken = "spoofed.forged.jwt";
         webClient.post().uri("/api/vectors/calculateMagnitude")
                 .headers(headers -> headers.setBearerAuth("user.spoof-tester"))
+                .header(HttpHeaders.COOKIE, "session=sensitive-cookie")
                 .header(InternalAuthTokenService.LEGACY_HEADER_NAME, "true")
                 .header(InternalAuthTokenService.HEADER_NAME, spoofedForgedToken)
                 .exchange()
                 .expectStatus().isOk()
-                .expectHeader().exists("X-Concurrency-Limit")
-                .expectHeader().exists("X-Concurrency-InFlight");
+                // M-4 regression: internal saturation telemetry must NOT be exposed by default
+                .expectHeader().doesNotExist("X-Concurrency-Limit")
+                .expectHeader().doesNotExist("X-Concurrency-InFlight")
+                .expectHeader().valueEquals("Referrer-Policy", "no-referrer")
+                .expectHeader().exists("Content-Security-Policy");
 
-        // Gateway MUST strip legacy X-Gateway-Validated and client-supplied X-Internal-Auth
+        // C-4 regression: end-user Authorization Bearer JWT and Cookie must NEVER leak downstream
+        assertThat(lastObservedAuthorizationHeader.get()).isNull();
+        assertThat(lastObservedCookieHeader.get()).isNull();
         assertThat(lastObservedLegacyHeader.get()).isNull();
         assertThat(lastObservedInternalAuthHeader.get())
                 .isNotNull()
@@ -289,29 +353,32 @@ class GatewaySecurityAndRateLimitTests {
         assertThat(claims).isNotNull();
         assertThat(claims.subject()).isEqualTo("spoof-tester");
         assertThat(claims.issuer()).isEqualTo("api-gateway");
+        assertThat(claims.audience()).isEqualTo("vector-service");
+        assertThat(claims.httpMethod()).isEqualTo("POST");
+        assertThat(claims.requestPath()).isEqualTo("/api/vectors/calculateMagnitude");
         assertThat(claims.jti()).isNotBlank();
         assertThat(claims.roles()).contains("ROLE_ADMIN", "ROLE_USER");
-        assertThat(claims.expiresAt() - claims.issuedAt()).isEqualTo(30L);
+        assertThat(claims.expiresAt() - claims.issuedAt()).isEqualTo(15L);
     }
 
     @Test
-    void testInternalAuthTokenVerification_shouldRejectForgedAndExpiredTokens() throws Exception {
+    void testInternalAuthTokenVerification_shouldRejectForgedExpiredTrailingDotAndSupportKeyRotation() throws Exception {
         long now = Instant.now().getEpochSecond();
 
-        // 1. Wrong signing secret (forged token)
+        // 1. Wrong signing secret
         String forgedSecretToken = mintCustomJwt(
-                Map.of("alg", "HS256", "typ", "JWT"),
+                Map.of("alg", "HS256", "typ", "JWT", "kid", "v1"),
                 Map.of("sub", "alice", "roles", List.of("ROLE_USER"), "jti", UUID.randomUUID().toString(),
-                        "iss", "api-gateway", "iat", now, "exp", now + 30),
+                        "iss", "api-gateway", "iat", now, "exp", now + 15),
                 "attacker-wrong-secret-key-at-least-32-bytes!"
         );
         assertThatThrownBy(() -> internalAuthTokenService.verifyToken(forgedSecretToken))
                 .isInstanceOf(InternalAuthTokenException.class)
                 .hasMessageContaining("signature");
 
-        // 2. Expired token (exp in the past beyond clock skew)
+        // 2. Expired token
         String expiredToken = mintCustomJwt(
-                Map.of("alg", "HS256", "typ", "JWT"),
+                Map.of("alg", "HS256", "typ", "JWT", "kid", "v1"),
                 Map.of("sub", "alice", "roles", List.of("ROLE_USER"), "jti", UUID.randomUUID().toString(),
                         "iss", "api-gateway", "iat", now - 60, "exp", now - 30),
                 TEST_SECRET
@@ -324,12 +391,72 @@ class GatewaySecurityAndRateLimitTests {
         String algNoneToken = mintCustomJwt(
                 Map.of("alg", "none", "typ", "JWT"),
                 Map.of("sub", "alice", "roles", List.of("ROLE_ADMIN"), "jti", UUID.randomUUID().toString(),
-                        "iss", "api-gateway", "iat", now, "exp", now + 30),
+                        "iss", "api-gateway", "iat", now, "exp", now + 15),
                 TEST_SECRET
         );
         assertThatThrownBy(() -> internalAuthTokenService.verifyToken(algNoneToken))
                 .isInstanceOf(InternalAuthTokenException.class)
                 .hasMessageContaining("alg");
+
+        // 4. H-5 regression: trailing dot smuggling rejected + method/path/audience binding enforced
+        String validBoundToken = internalAuthTokenService.mintToken(
+                "alice", List.of("ROLE_USER"), "vector-service", "GET", "/api/vectors/history");
+        assertThatThrownBy(() -> internalAuthTokenService.verifyToken(validBoundToken + "."))
+                .isInstanceOf(InternalAuthTokenException.class)
+                .hasMessageContaining("Malformed");
+        assertThatThrownBy(() -> internalAuthTokenService.verifyToken(
+                validBoundToken, "vector-service", "POST", "/api/vectors/history"))
+                .isInstanceOf(InternalAuthTokenException.class)
+                .hasMessageContaining("method");
+
+        // 5. H-5 regression: dual-key zero-downtime rotation verifies previous key (kid=v0)
+        String rotatedSecret = "new-rotated-production-secret-key-at-least-32-bytes!";
+        String previousSecret = "old-previous-production-secret-key-at-least-32-bytes!";
+        var prodEnv = new MockEnvironment();
+        prodEnv.setActiveProfiles("prod");
+        var rotatedService = new InternalAuthTokenService(
+                "v2", rotatedSecret, "v1", previousSecret, "api-gateway", "vector-service", 15, 5, prodEnv);
+        var oldService = new InternalAuthTokenService(
+                "v1", previousSecret, "v0", "", "api-gateway", "vector-service", 15, 5, prodEnv);
+
+        String oldKeyToken = oldService.mintToken("alice", List.of("ROLE_USER"));
+        assertThat(rotatedService.verifyToken(oldKeyToken).subject()).isEqualTo("alice");
+    }
+
+    @Test
+    void testDefaultDevSecret_shouldFailClosedOutsideLocalOrTestProfiles() {
+        // H-2 regression: default (no profile) and staging profiles must refuse the committed dev secret
+        var defaultEnv = new MockEnvironment();
+        assertThatThrownBy(() -> new InternalAuthTokenService(TEST_SECRET, "api-gateway", 15, 5, defaultEnv))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("forbidden");
+
+        var prodAndLocalEnv = new MockEnvironment();
+        prodAndLocalEnv.setActiveProfiles("prod", "local");
+        assertThatThrownBy(() -> new InternalAuthTokenService(TEST_SECRET, "api-gateway", 15, 5, prodAndLocalEnv))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("forbidden");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testOversizedJsonPayload_shouldReturn413WithoutReachingBackend() {
+        // H-3 regression: JSON bodies > 1MB must be rejected with RFC 9457 413 before reaching backend
+        doReturn(9L).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
+
+        String oversizedJson = "{\"pad\":\"" + "a".repeat(1_050_000) + "\"}";
+        webClient.post().uri("/api/vectors/calculateMagnitude")
+                .headers(headers -> headers.setBearerAuth("user.oversized-payload-tester"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(oversizedJson)
+                .exchange()
+                .expectStatus().isEqualTo(413)
+                .expectHeader().contentTypeCompatibleWith(Objects.requireNonNull(MediaType.APPLICATION_PROBLEM_JSON))
+                .expectBody()
+                .jsonPath("$.status").isEqualTo(413)
+                .jsonPath("$.title").isEqualTo("Payload Too Large");
+
+        assertThat(magnitudeBackendHits.get()).isZero();
     }
 
     @Test
@@ -337,7 +464,6 @@ class GatewaySecurityAndRateLimitTests {
     void testAdaptiveConcurrencyShedding_shouldReturnRfc9457_503WhenConcurrencyExceeded() throws Exception {
         doReturn(9L).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
 
-        // Restrict rest partition concurrency ceiling to 2 slots to test saturation deterministically
         adaptiveConcurrencyFilter.getRestLimiter().overrideLimitForTesting(2);
         slowSlotsOccupiedLatch = new CountDownLatch(2);
         releaseSlowRequestsLatch = new CountDownLatch(1);
@@ -356,29 +482,26 @@ class GatewaySecurityAndRateLimitTests {
                             .expectStatus().isOk()
             );
 
-            // Wait until both concurrency slots are actively blocked downstream
             assertThat(slowSlotsOccupiedLatch.await(5, TimeUnit.SECONDS)).isTrue();
 
-            // 3rd request from a distinct user must be shed immediately by AdaptiveConcurrencyFilter (0 backend hits)
             webClient.post().uri("/api/vectors/slow-ai")
                     .headers(headers -> headers.setBearerAuth("user.concurrency-shed-3"))
                     .exchange()
                     .expectStatus().isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
                     .expectHeader().valueEquals("Retry-After", "2")
-                    .expectHeader().valueEquals("X-Concurrency-Limit", "2")
-                    .expectHeader().valueEquals("X-Concurrency-InFlight", "2")
+                    .expectHeader().doesNotExist("X-Concurrency-Limit")
+                    .expectHeader().doesNotExist("X-Concurrency-InFlight")
                     .expectHeader().contentTypeCompatibleWith(Objects.requireNonNull(MediaType.APPLICATION_PROBLEM_JSON))
                     .expectBody()
                     .jsonPath("$.title").isEqualTo("Service Unavailable")
                     .jsonPath("$.status").isEqualTo(503)
                     .jsonPath("$.instance").isEqualTo("/api/vectors/slow-ai")
-                    .jsonPath("$.concurrencyLimit").isEqualTo(2)
-                    .jsonPath("$.inFlight").isEqualTo(2)
-                    .jsonPath("$.retryAfterSeconds").isEqualTo(2);
+                    .jsonPath("$.retryAfterSeconds").isEqualTo(2)
+                    .jsonPath("$.concurrencyLimit").doesNotExist()
+                    .jsonPath("$.inFlight").doesNotExist();
 
             assertThat(slowAiHits.get()).isEqualTo(2);
 
-            // Release the 2 held backend requests and verify slots drain cleanly
             releaseSlowRequestsLatch.countDown();
             req1.get(5, TimeUnit.SECONDS);
             req2.get(5, TimeUnit.SECONDS);
@@ -386,7 +509,6 @@ class GatewaySecurityAndRateLimitTests {
             releaseSlowRequestsLatch.countDown();
         }
 
-        // Subsequent request succeeds once in-flight slots drain back to 0
         assertThat(adaptiveConcurrencyFilter.getRestLimiter().getInFlight()).isZero();
         webClient.post().uri("/api/vectors/slow-ai")
                 .headers(headers -> headers.setBearerAuth("user.concurrency-shed-3"))
@@ -401,7 +523,6 @@ class GatewaySecurityAndRateLimitTests {
                 .responseTimeout(Objects.requireNonNull(Duration.ofSeconds(10)))
                 .build();
 
-        // 3. Rapidly fire 10 valid requests WITH bearer tokens using modern Java IntStream
         IntStream.range(0, 10).forEach(i ->
                 patientClient.post().uri("/api/vectors/calculateMagnitude")
                         .headers(headers -> headers.setBearerAuth("mock-test-token-string"))
@@ -409,8 +530,6 @@ class GatewaySecurityAndRateLimitTests {
                         .expectStatus().isOk()
         );
 
-        // 4. An 11th request must be blocked by the atomic Valkey/Redis Lua script.
-        // The Lua script has 10 entries for "local-admin-tester" in Redis, so it will block this one.
         patientClient.post().uri("/api/vectors/calculateMagnitude")
                 .headers(headers -> headers.setBearerAuth("mock-test-token-string"))
                 .exchange()
@@ -426,14 +545,16 @@ class GatewaySecurityAndRateLimitTests {
     }
 
     @Test
-    void testPing_shouldEnforceIpRateLimit429() {
+    void testPing_shouldEnforceIpRateLimit429AndIgnoreSpoofedLeftmostXForwardedFor() {
         var patientClient = webClient.mutate()
                 .responseTimeout(Objects.requireNonNull(Duration.ofSeconds(10)))
                 .build();
 
-        // /api/vectors/ping is unauthenticated (permitAll) and must be rate-limited by client IP
+        // C-3 regression: attacker rotates leftmost X-Forwarded-For while Cloud LB appends real client IP on the right.
+        // Tomcat RemoteIpValve (right-to-left) must resolve 203.0.113.50 consistently and block the 11th request.
         IntStream.range(0, 10).forEach(i ->
                 patientClient.get().uri("/api/vectors/ping")
+                        .header("X-Forwarded-For", "198.51.100." + i + ", 203.0.113.50")
                         .exchange()
                         .expectStatus().isOk()
         );
@@ -443,6 +564,7 @@ class GatewaySecurityAndRateLimitTests {
         assertThat(lastVerifiedClaims.get().roles()).isEmpty();
 
         patientClient.get().uri("/api/vectors/ping")
+                .header("X-Forwarded-For", "198.51.100.99, 203.0.113.50")
                 .exchange()
                 .expectStatus().isEqualTo(HttpStatus.TOO_MANY_REQUESTS)
                 .expectHeader().valueEquals("X-RateLimit-Limit", "10")
@@ -457,12 +579,11 @@ class GatewaySecurityAndRateLimitTests {
                 .responseTimeout(Objects.requireNonNull(Duration.ofSeconds(10)))
                 .build();
 
-        // 1. Simulate a complete Valkey/Redis cluster outage
         doThrow(new RedisConnectionFailureException("Simulated Valkey cluster outage"))
                 .when(redisTemplate)
                 .execute(any(RedisScript.class), anyList(), any(), any());
 
-        // 2. Fire 10 requests as "user:outage-tester" (supported by LocalSecurityMockConfig:
+        // Fire 10 requests as "user:outage-tester" (supported by LocalSecurityMockConfig:
         //    - Requests 1-5 fail on Redis, trip the Circuit Breaker OPEN, and fall back to local JVM memory.
         //    - Requests 6-10 short-circuit Redis completely (0 network calls) and use local JVM memory.
         IntStream.range(0, 10).forEach(i ->
@@ -481,7 +602,7 @@ class GatewaySecurityAndRateLimitTests {
                 .expectHeader().valueEquals("X-RateLimit-Remaining", "0")
                 .expectHeader().exists("Retry-After");
 
-        // 4. PROVE CIRCUIT BREAKER TRIPPED: Out of 11 HTTP requests, Redis was only called 5 times!
+        // 4. Out of 11 HTTP requests, Redis was only called 5 times!
         verify(redisTemplate, times(5))
                 .execute(any(RedisScript.class), anyList(), any(), any());
     }
@@ -529,7 +650,6 @@ class GatewaySecurityAndRateLimitTests {
             assertThat(doneLatch.await(15, TimeUnit.SECONDS)).isTrue();
         }
 
-        // Atomic ConcurrentHashMap.compute GCRA must strictly allow 10 and block 20 with zero TOCTOU leaks
         assertThat(allowedCount.get()).isEqualTo(10);
         assertThat(blockedCount.get()).isEqualTo(20);
     }
@@ -541,7 +661,6 @@ class GatewaySecurityAndRateLimitTests {
                 .when(redisTemplate)
                 .execute(any(RedisScript.class), anyList(), any(), any());
 
-        // 1. 5 failed Valkey calls trip circuit to OPEN
         IntStream.range(0, 5).forEach(i ->
                 webClient.post().uri("/api/vectors/calculateMagnitude")
                         .headers(headers -> headers.setBearerAuth("user.half-open-tester"))
@@ -550,7 +669,6 @@ class GatewaySecurityAndRateLimitTests {
         );
         verify(redisTemplate, times(5)).execute(any(RedisScript.class), anyList(), any(), any());
 
-        // 2. While OPEN, requests short-circuit Valkey completely
         IntStream.range(0, 2).forEach(i ->
                 webClient.post().uri("/api/vectors/calculateMagnitude")
                         .headers(headers -> headers.setBearerAuth("user.half-open-tester"))
@@ -559,7 +677,6 @@ class GatewaySecurityAndRateLimitTests {
         );
         verify(redisTemplate, times(5)).execute(any(RedisScript.class), anyList(), any(), any());
 
-        // 3. Simulate cooldown elapsed and Valkey recovering with a slow probe
         ((AtomicLong) Objects.requireNonNull(
                 ReflectionTestUtils.getField(rateLimiterFilter, "circuitOpenUntilMillis")))
                 .set(System.currentTimeMillis() - 1L);
@@ -572,7 +689,6 @@ class GatewaySecurityAndRateLimitTests {
             return 2L;
         }).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
 
-        // 4. Fire 2 concurrent requests at cooldown expiration: only 1 probe hits Valkey (HALF_OPEN)
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var firstCallFuture = executor.submit(() ->
                     webClient.post().uri("/api/vectors/calculateMagnitude")
@@ -583,7 +699,6 @@ class GatewaySecurityAndRateLimitTests {
 
             assertThat(probeEntered.await(5, TimeUnit.SECONDS)).isTrue();
 
-            // Second concurrent request while probe is in-flight must NOT stampede Valkey
             webClient.post().uri("/api/vectors/calculateMagnitude")
                     .headers(headers -> headers.setBearerAuth("user.half-open-tester"))
                     .exchange()
@@ -595,7 +710,6 @@ class GatewaySecurityAndRateLimitTests {
             firstCallFuture.get(5, TimeUnit.SECONDS);
         }
 
-        // 5. After single HALF_OPEN probe succeeds, circuit is CLOSED again and next request uses Valkey
         doReturn(1L).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
         webClient.post().uri("/api/vectors/calculateMagnitude")
                 .headers(headers -> headers.setBearerAuth("user.half-open-tester"))
@@ -614,7 +728,6 @@ class GatewaySecurityAndRateLimitTests {
                 .headers(headers -> headers.setBearerAuth("user.post-no-retry-tester"))
                 .exchange();
 
-        // POST is non-idempotent: backend must be hit exactly once (zero retries)
         assertThat(postNoRetryHits.get()).isEqualTo(1);
     }
 
@@ -631,30 +744,25 @@ class GatewaySecurityAndRateLimitTests {
                 .headers(headers -> headers.setBearerAuth("user.get-retry-tester"))
                 .exchange();
 
-        // GET is idempotent with retries=2: 1 initial attempt + 2 retries = 3 backend hits
         assertThat(getRetryHits.get()).isEqualTo(3);
     }
 
     @Test
-    void testCircuitBreakerFallback_shouldReturnRfc9457ProblemDetail503() {
-        // 5. Verify the Resilience4j fallback endpoint returns a valid RFC 9457 ProblemDetail contract
+    void testDirectExternalFallback_shouldBeDeniedOutsideForwardDispatch() {
+        // H-6 regression: /fallback is internal FORWARD-only (never directly reachable by external callers)
         webClient.get().uri("/fallback")
                 .exchange()
-                .expectStatus().isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
-                .expectHeader().valueEquals("Retry-After", "20")
-                .expectHeader().contentTypeCompatibleWith(Objects.requireNonNull(MediaType.APPLICATION_PROBLEM_JSON))
-                .expectBody()
-                .jsonPath("$.title").isEqualTo("Service Unavailable")
-                .jsonPath("$.status").isEqualTo(503)
-                .jsonPath("$.detail").isEqualTo("The AI generation service is experiencing heavy traffic and is temporarily unavailable. Please retry shortly.")
-                .jsonPath("$.instance").isEqualTo("/fallback")
-                .jsonPath("$.retryAfterSeconds").isEqualTo(20)
-                .jsonPath("$.timestamp").exists();
+                .expectStatus().isUnauthorized();
+
+        webClient.get().uri("/fallback")
+                .headers(headers -> headers.setBearerAuth("user.spoof-tester"))
+                .exchange()
+                .expectStatus().isForbidden();
     }
 
     @Test
     @SuppressWarnings("unchecked")
-    void testCircuitBreakerFallback_shouldPreserveOriginalForwardUri() {
+    void testCircuitBreakerFallback_shouldReturnRfc9457AndPreserveOriginalForwardUri() {
         doReturn(9L).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
 
         webClient.post().uri("/api/vectors/trigger-fallback")
@@ -664,7 +772,12 @@ class GatewaySecurityAndRateLimitTests {
                 .expectHeader().valueEquals("Retry-After", "20")
                 .expectHeader().contentTypeCompatibleWith(Objects.requireNonNull(MediaType.APPLICATION_PROBLEM_JSON))
                 .expectBody()
-                .jsonPath("$.instance").isEqualTo("/api/vectors/trigger-fallback");
+                .jsonPath("$.title").isEqualTo("Service Unavailable")
+                .jsonPath("$.status").isEqualTo(503)
+                .jsonPath("$.detail").isEqualTo("The AI generation service is experiencing heavy traffic and is temporarily unavailable. Please retry shortly.")
+                .jsonPath("$.instance").isEqualTo("/api/vectors/trigger-fallback")
+                .jsonPath("$.retryAfterSeconds").isEqualTo(20)
+                .jsonPath("$.timestamp").exists();
     }
 
     private static String mintCustomJwt(Map<String, Object> header, Map<String, Object> payload, String secret) throws Exception {
@@ -679,71 +792,3 @@ class GatewaySecurityAndRateLimitTests {
         return signingInput + "." + sig;
     }
 }
-
-// package com.example.demo; 
-
-// import org.junit.jupiter.api.Test;
-// import org.springframework.beans.factory.annotation.Autowired;
-// import org.springframework.boot.test.context.SpringBootTest;
-// import org.springframework.http.HttpStatus;
-// import org.springframework.test.web.reactive.server.WebTestClient;
-// import java.time.Duration;
-
-// @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-// class GatewaySecurityAndRateLimitTests {
-
-//     // @Autowired
-//     // private WebTestClient webClient; 
-
-//     // @Test
-//     // void testHackerAttempt_shouldReturn401Unauthorized() {
-//     //     webClient.post().uri("/api/vectors/calculateMagnitude")
-//     //             .exchange() 
-//     //             .expectStatus().isUnauthorized(); 
-//     // }
-
-//     // @Test
-//     // void testSpammingServer_shouldTriggerRateLimiter429() {
-//     //     WebTestClient patientClient = webClient.mutate()
-//     //             .responseTimeout(java.util.Objects.requireNonNull(Duration.ofSeconds(10)))
-//     //             .build();
-
-//     //     // 1. We use a loop to rapidly fire 10 valid requests.
-//     //     // The bouncer's sliding window will let all 10 of these through.
-//     //     for (int i = 0; i < 10; i++) {
-//     //         patientClient.post().uri("/api/vectors/calculateMagnitude")
-//     //                 .headers(headers -> headers.setBasicAuth("admin", "vector-secret-123"))
-//     //                 .exchange(); 
-//     //     }
-
-//     //     // 2. The Trap: Fire the 11th request instantly.
-//     //     // The queue now has 10 timestamps from the last 30 seconds, so the bouncer MUST block this one.
-//     //     patientClient.post().uri("/api/vectors/calculateMagnitude")
-//     //             .headers(headers -> headers.setBasicAuth("admin", "vector-secret-123"))
-//     //             .exchange() 
-//     //             .expectStatus().isEqualTo(HttpStatus.TOO_MANY_REQUESTS) 
-//     //             .expectBody() 
-//     //             .jsonPath("$.error").isEqualTo("Too Many Requests"); 
-//     // }
-
-// //     @Test
-// //     void testSpammingServer_shouldTriggerRateLimiter429() {
-// //         // Give the test robot 10 seconds of patience to account for the server's cold start!
-// //         WebTestClient patientClient = webClient.mutate()
-// //                 .responseTimeout(Duration.ofSeconds(10))
-// //                 .build();
-
-// //         // 1. Send Request #1 (Warms up the server and spends the first token)
-// //         patientClient.post().uri("/api/vectors/calculateMagnitude")
-// //                 .headers(headers -> headers.setBasicAuth("admin", "vector-secret-123"))
-// //                 .exchange(); // We don't check the status here, because Port 8081 isn't running in the test environment!
-
-// //         // 2. Send Request #2 immediately after (Fired in milliseconds!)
-// //         patientClient.post().uri("/api/vectors/calculateMagnitude")
-// //                 .headers(headers -> headers.setBasicAuth("admin", "vector-secret-123"))
-// //                 .exchange() 
-// //                 .expectStatus().isEqualTo(HttpStatus.TOO_MANY_REQUESTS) 
-// //                 .expectBody() 
-// //                 .jsonPath("$.error").isEqualTo("Too Many Requests"); 
-// //     }
-// }

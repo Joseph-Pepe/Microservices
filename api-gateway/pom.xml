@@ -6,7 +6,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.0.8</version>
+        <version>4.1.3</version>
         <relativePath/>
     </parent>
 
@@ -16,10 +16,13 @@
     <name>api-gateway</name>
 
     <properties>
-        <!-- JDK 26 (JEP 516 ZGC Object Caching) -->
-        <java.version>26</java.version>
-        <!-- Spring Cloud 2025.1.x (Oakwood) is the official release train for Spring Boot 4.0.x -->
-        <spring-cloud.version>2025.1.3</spring-cloud.version>
+        <!-- JDK 27 (patched 27.0.1.1+ for CVE-2026-114938; retains JEP 516 ZGC AOT object caching) -->
+        <!-- Switch to 25 if you prefer LTS (note: JEP 516 ZGC AOT object caching requires JDK 27+) -->
+        <java.version>27</java.version>
+        <!-- Spring Cloud 2025.1.5 (Oakwood) is the patched release train for Spring Boot 4.1.x -->
+        <spring-cloud.version>2025.1.5</spring-cloud.version>
+        <!-- Explicitly pin Tomcat >= 11.0.30 (fixes CVE-2026-86350 HTTP/2 header mix-up & CVE-2026-116561) -->
+        <tomcat.version>11.0.30</tomcat.version>
     </properties>
 
     <dependencies>
@@ -28,31 +31,32 @@
             <artifactId>spring-boot-starter-security</artifactId>
         </dependency>
 
-        <!-- 1. Spring Boot Actuator (Provides the Observation Registry) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
 
-        <!-- 2. Micrometer Tracing Bridge for OpenTelemetry -->
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-tracing-bridge-otel</artifactId>
         </dependency>
 
-        <!-- 3. OpenTelemetry Exporter (Ships traces via OTLP protocol) -->
+        <!-- FP-S2: Export gateway resilience & security metrics via OTLP to OpenTelemetry Collector -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-otlp</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>io.opentelemetry</groupId>
             <artifactId>opentelemetry-exporter-otlp</artifactId>
         </dependency>
 
-        <!-- 4. Circuit Breaker & Resilience (Prevents cascading failures) -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
             <artifactId>spring-cloud-starter-circuitbreaker-resilience4j</artifactId>
         </dependency>
 
-        <!-- Spring Cloud 2025.1+ Servlet Gateway Starter for Spring Boot 4 -->
         <dependency>
             <groupId>org.springframework.cloud</groupId>
             <artifactId>spring-cloud-starter-gateway-server-webmvc</artifactId>
@@ -68,7 +72,6 @@
             <artifactId>spring-cloud-starter-loadbalancer</artifactId>
         </dependency>
 
-        <!-- Native Lettuce Netty multiplexing (no commons-pool2 lock contention under Virtual Threads) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
@@ -77,6 +80,12 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
+        </dependency>
+
+        <!-- Strictly bounded, leak-free local fallback cache for DistributedRateLimiterFilter (BOM-managed) -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
         </dependency>
 
         <dependency>

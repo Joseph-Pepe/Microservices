@@ -7,22 +7,59 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384
+    spike_limit_mib: 96
+
+  attributes/scrub:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.x_internal_auth
+        action: delete
+      - key: http.request.header.x_gateway_validated
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: http.response.header.set_cookie
+        action: delete
+
+  redaction:
+    allow_all_keys: true
+    blocked_values:
+      - "Bearer\\s+[A-Za-z0-9\\-._~+/]+=*"
+      - "eyJ[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]+\\.[A-Za-z0-9_\\-]+"
+
   batch:
     timeout: 1s
     send_batch_size: 1024
+    send_batch_max_size: 2048
 
 exporters:
   zipkin:
     endpoint: "http://zipkin:9411/api/v2/spans"
-  # To route to Grafana Tempo, Jaeger v2, or Datadog in production, simply add an otlp exporter here:
+  debug:
+    verbosity: basic
+  # Production recommendation: switch both pipelines to OTLP/gRPC over TLS:
   # otlp/tempo:
-  #   endpoint: "tempo:4317"
+  #   endpoint: "tempo.internal:4317"
+  #   compression: zstd
   #   tls:
-  #     insecure: true
+  #     ca_file: /etc/otel/certs/ca.crt
+  # otlp/metrics:
+  #   endpoint: "mimir-or-prometheus.internal:4317"
+  #   compression: zstd
+  #   tls:
+  #     ca_file: /etc/otel/certs/ca.crt
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
+      processors: [memory_limiter, attributes/scrub, redaction, batch]
       exporters: [zipkin]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]

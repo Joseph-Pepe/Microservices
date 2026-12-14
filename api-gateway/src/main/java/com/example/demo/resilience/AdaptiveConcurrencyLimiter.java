@@ -1,13 +1,15 @@
 package com.example.demo.resilience;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Concurrency-limits style Gradient2 Adaptive Concurrency Limiter (Little's Law).
+ * Lock-free Gradient2 Adaptive Concurrency Limiter (Little's Law).
  * - Lock-free CAS admission guarantees inFlight never overshoots currentLimit under Virtual Thread bursts.
- * - Asymmetric EWMA longRtt prevents baseline drift during sustained downstream saturation.
- * - App-limited guard prevents inflating currentLimit when traffic is idle.
+ * - Lock-free LongAdder sample accumulation + single-winner CAS window roll eliminates global monitor contention.
+ * - Asymmetric EWMA longRtt + cold-start overload guard prevents baseline poisoning during outages.
  */
 public class AdaptiveConcurrencyLimiter {
 
@@ -22,12 +24,12 @@ public class AdaptiveConcurrencyLimiter {
     private final AtomicInteger currentLimit;
     private final AtomicInteger inFlight = new AtomicInteger(0);
 
-    private final Object windowLock = new Object();
-    private long windowStartNanos;
-    private long windowRttSumNanos = 0L;
-    private long windowSampleCount = 0L;
-    private int windowMaxInFlight = 0;
-    private double longRttNanos = 0.0;
+    private final LongAdder windowRttSumNanos = new LongAdder();
+    private final LongAdder windowSampleCount = new LongAdder();
+    private final AtomicInteger windowMaxInFlight = new AtomicInteger(0);
+    private final AtomicLong windowStartNanos;
+    private final AtomicBoolean windowRolling = new AtomicBoolean(false);
+    private volatile double longRttNanos = 0.0;
 
     private final AtomicLong totalAdmitted = new AtomicLong(0L);
     private final AtomicLong totalShed = new AtomicLong(0L);
@@ -54,7 +56,7 @@ public class AdaptiveConcurrencyLimiter {
         this.windowDurationNanos = Math.max(0L, windowMs) * 1_000_000L;
         this.retryAfterSeconds = Math.max(1, retryAfterSeconds);
         this.currentLimit = new AtomicInteger(initialLimit);
-        this.windowStartNanos = System.nanoTime();
+        this.windowStartNanos = new AtomicLong(System.nanoTime());
     }
 
     public AdmissionResult tryAcquire() {
@@ -93,60 +95,73 @@ public class AdaptiveConcurrencyLimiter {
     }
 
     private void recordSample(long rttNanos, int observedInFlight, boolean overloaded) {
-        long nowNanos = System.nanoTime();
-        synchronized (windowLock) {
-            if (overloaded && longRttNanos > 0.0) {
-                // Force overload RTT sample at least 2x baseline so Gradient2 shrinks cleanly on timeouts/504s
-                long penalizedRtt = (long) Math.max(rttNanos, longRttNanos * rttTolerance * 1.5);
-                windowRttSumNanos += penalizedRtt;
-            } else {
-                windowRttSumNanos += rttNanos;
-            }
-            windowSampleCount++;
-            if (observedInFlight > windowMaxInFlight) {
-                windowMaxInFlight = observedInFlight;
-            }
+        double baseline = this.longRttNanos;
+        if (overloaded && baseline <= 0.0) {
+            // Never seed the healthy RTT baseline from cold-start 503/504 timeouts; shrink immediately
+            currentLimit.updateAndGet(old -> Math.max(minLimit, (int) Math.floor(old * 0.75)));
+            return;
+        }
 
-            if (windowSampleCount < 4L || (windowDurationNanos > 0L && (nowNanos - windowStartNanos) < windowDurationNanos)) {
+        long sample = (overloaded && baseline > 0.0)
+                ? (long) Math.max(rttNanos, baseline * rttTolerance * 1.5)
+                : rttNanos;
+
+        windowRttSumNanos.add(sample);
+        windowSampleCount.increment();
+        windowMaxInFlight.accumulateAndGet(observedInFlight, Math::max);
+
+        long nowNanos = System.nanoTime();
+        long start = windowStartNanos.get();
+        if ((windowDurationNanos > 0L && (nowNanos - start) < windowDurationNanos)
+                || windowSampleCount.sum() < 4L) {
+            return;
+        }
+
+        if (!windowRolling.compareAndSet(false, true)) {
+            return;
+        }
+
+        try {
+            long samples = windowSampleCount.sumThenReset();
+            long sum = windowRttSumNanos.sumThenReset();
+            int maxInFlight = windowMaxInFlight.getAndSet(0);
+            windowStartNanos.set(nowNanos);
+
+            if (samples < 4L) {
                 return;
             }
 
-            double shortRtt = (double) windowRttSumNanos / (double) windowSampleCount;
-            if (longRttNanos <= 0.0) {
-                longRttNanos = shortRtt;
-            } else if (shortRtt < longRttNanos) {
-                // Fast downward recovery toward healthy latency baseline
-                longRttNanos = (0.8 * longRttNanos) + (0.2 * shortRtt);
+            double shortRtt = (double) sum / (double) samples;
+            double currentLongRtt = this.longRttNanos;
+            double updatedLongRtt;
+            if (currentLongRtt <= 0.0) {
+                updatedLongRtt = shortRtt;
+            } else if (shortRtt < currentLongRtt) {
+                updatedLongRtt = (0.8 * currentLongRtt) + (0.2 * shortRtt);
             } else {
-                // Very slow upward drift so sustained overload cannot disguise queueing delay
-                longRttNanos = (0.98 * longRttNanos) + (0.02 * shortRtt);
+                updatedLongRtt = (0.98 * currentLongRtt) + (0.02 * shortRtt);
             }
+            this.longRttNanos = updatedLongRtt;
 
             int oldLimit = currentLimit.get();
-            double toleratedBaseline = longRttNanos * rttTolerance;
+            double toleratedBaseline = updatedLongRtt * rttTolerance;
             int newLimit;
 
             if (shortRtt <= toleratedBaseline) {
-                // Healthy RTT: additive increase only if concurrency was meaningfully utilized (app-limited guard)
-                if (windowMaxInFlight >= Math.max(1, oldLimit / 2)) {
+                if (maxInFlight >= Math.max(1, oldLimit / 2)) {
                     int queueHeadroom = Math.max(1, (int) Math.sqrt(oldLimit));
                     newLimit = Math.min(maxLimit, oldLimit + queueHeadroom);
                 } else {
                     newLimit = oldLimit;
                 }
             } else {
-                // Queueing detected: multiplicative decrease via Gradient2
                 double gradient = Math.max(0.5, Math.min(1.0, toleratedBaseline / shortRtt));
                 newLimit = Math.max(minLimit, (int) Math.floor(oldLimit * gradient));
             }
 
             currentLimit.set(newLimit);
-
-            // Reset sample window
-            windowStartNanos = nowNanos;
-            windowRttSumNanos = 0L;
-            windowSampleCount = 0L;
-            windowMaxInFlight = 0;
+        } finally {
+            windowRolling.set(false);
         }
     }
 
@@ -179,17 +194,16 @@ public class AdaptiveConcurrencyLimiter {
     }
 
     public void reset() {
-        synchronized (windowLock) {
-            currentLimit.set(initialLimit);
-            inFlight.set(0);
-            windowStartNanos = System.nanoTime();
-            windowRttSumNanos = 0L;
-            windowSampleCount = 0L;
-            windowMaxInFlight = 0;
-            longRttNanos = 0.0;
-            totalAdmitted.set(0L);
-            totalShed.set(0L);
-        }
+        currentLimit.set(initialLimit);
+        inFlight.set(0);
+        windowRttSumNanos.reset();
+        windowSampleCount.reset();
+        windowMaxInFlight.set(0);
+        windowStartNanos.set(System.nanoTime());
+        windowRolling.set(false);
+        longRttNanos = 0.0;
+        totalAdmitted.set(0L);
+        totalShed.set(0L);
     }
 
     public record AdmissionResult(boolean admitted, int limit, int inFlight) {

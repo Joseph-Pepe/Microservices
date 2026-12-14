@@ -1,47 +1,57 @@
 server:
   # ${ENVIRONMENT_VARIABLE_NAME:default_value} injects parameterized environment variable with a fallback to port 8080 (i.e., dynamic port binding).
   port: ${PORT:8080}
-  # 1. CRITICAL FOR AWS/GCP/AZURE: Trust X-Forwarded-For & X-Forwarded-Proto from Cloud Load Balancers
-  forward-headers-strategy: framework
-  # 2. ZERO-DOWNTIME DEPLOYMENTS: Wait for active Virtual Threads to finish before stopping container
+  forward-headers-strategy: native
   shutdown: graceful
+  max-http-request-header-size: 8KB
 
-  # 3. HTTP/2 Support (Massively reduces latency via connection multiplexing)
+  # HTTP/2 Support (Massively reduces latency via connection multiplexing)
   http2:
     enabled: true
 
-  # 4. GZIP Payload Compression (Shrinks large JSON arrays by ~70-80%)
+  # GZIP Payload Compression (Shrinks large JSON arrays)
+  # P-M3: Default false behind Cloud LB / Cloud CDN / Cloudflare (which compress with Brotli at the edge).
+  # Set SERVER_COMPRESSION_ENABLED=true when serving clients directly without a compressing edge proxy.
   compression:
-    enabled: true
+    enabled: ${SERVER_COMPRESSION_ENABLED:false}
     min-response-size: 1024 # Only compress payloads larger than 1KB to save CPU
     mime-types: application/json,application/problem+json,application/xml,text/plain,text/css,application/javascript
 
-  # 5. Tomcat Socket & Connection Tuning (Optimized for Virtual Threads)
+  # Tomcat Socket & Connection Tuning (Optimized for Virtual Threads)
   tomcat:
     # Max simultaneous TCP connections Tomcat will hold open. 
-    # Because Virtual Threads use almost zero RAM, we can safely bump this from the default (8192) to 20000.
+    # Bump this from the default (8192) to 20000.
     max-connections: 20000
-
     # The OS-level TCP backlog queue. If 20,000 users are connected, and 2,000 more try to connect 
     # at the exact same millisecond, they wait in this queue instead of getting "Connection Refused".
     accept-count: 2000
-
     # Keep idle connections open for 60 seconds to prevent constant TLS handshake overhead.
     keep-alive-timeout: 60000
-    connection-timeout: 5000  # Drop dead TCP sockets after 5 seconds to prevent Slowloris DDoS attacks
+    connection-timeout: 5000
 
-    # Payload Size Limits (Anti-OOM JSON Bomb): Drops oversized payload attacks (>1MB) at the socket edge to prevent hackers from exhausting heap memory.
+    # Payload Size Limits: Drops oversized payload (>1MB).
     max-http-form-post-size: 1MB
     max-swallow-size: 1MB
-    # Reduces unnecessary TLS re-handshakes during high-throughput bursts.
     max-keep-alive-requests: 1000
-# Custom Enterprise Rate Limit Configurations
+    remoteip:
+      remote-ip-header: x-forwarded-for
+      protocol-header: x-forwarded-proto
+      # Only trust private VPC / Cloud Run / GCP LB proxy hops; never trust arbitrary client X-Forwarded-For
+      internal-proxies: ${TRUSTED_INTERNAL_PROXIES:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|127\.0\.0\.1|::1}
+      trusted-proxies: ${TRUSTED_EDGE_PROXIES:35\.191\.\d{1,3}\.\d{1,3}|130\.211\.[0-3]\.\d{1,3}}
+
 app:
+  security:
+    # Hard limit enforced across JSON and chunked request bodies by MaxRequestBodySizeFilter
+    max-request-body-bytes: ${MAX_REQUEST_BODY_BYTES:1048576}
   rate-limit:
     window-ms: ${RATE_LIMIT_WINDOW_MS:30000} # 30 seconds in milliseconds
     limit: ${RATE_LIMIT_LIMIT:10}            # Max 10 requests allowed per window
+    # FP-S5: Weighted GCRA cost for AI SSE streaming requests (default 1; increase for token/GPU-weighted quotas)
+    stream-request-cost: ${RATE_LIMIT_STREAM_COST:1}
   adaptive-concurrency:
     enabled: ${ADAPTIVE_CONCURRENCY_ENABLED:true}
+    expose-debug-headers: ${ADAPTIVE_CONCURRENCY_EXPOSE_DEBUG_HEADERS:false}
     rest:
       initial-limit: ${CONCURRENCY_REST_INITIAL_LIMIT:64}
       min-limit: ${CONCURRENCY_REST_MIN_LIMIT:4}
@@ -59,67 +69,59 @@ app:
   proxy:
     connect-timeout: ${PROXY_CONNECT_TIMEOUT:3s}
     read-timeout: ${PROXY_READ_TIMEOUT:120s}
+    # 0 = auto-scale shards = clamp(availableProcessors, 2, 8)
+    client-shards: ${PROXY_CLIENT_SHARDS:0}
   internal-auth:
+    # FP-S3: Set to EdDSA once downstream vector-service verifies Ed25519 public keys
+    algorithm: ${INTERNAL_AUTH_ALGORITHM:HS256}
+    key-id: ${INTERNAL_AUTH_KEY_ID:v1}
     secret: ${INTERNAL_AUTH_SECRET:dev-only-internal-auth-hmac-secret-key-change-in-prod-32bytes!}
+    secret-file: ${INTERNAL_AUTH_SECRET_FILE:}
+    previous-key-id: ${INTERNAL_AUTH_PREVIOUS_KEY_ID:v0}
+    previous-secret: ${INTERNAL_AUTH_PREVIOUS_SECRET:}
+    ed25519:
+      private-key-pem: ${INTERNAL_AUTH_ED25519_PRIVATE_KEY_PEM:}
+      private-key-file: ${INTERNAL_AUTH_ED25519_PRIVATE_KEY_FILE:}
+      public-key-pem: ${INTERNAL_AUTH_ED25519_PUBLIC_KEY_PEM:}
+      public-key-file: ${INTERNAL_AUTH_ED25519_PUBLIC_KEY_FILE:}
+      previous-public-key-pem: ${INTERNAL_AUTH_ED25519_PREVIOUS_PUBLIC_KEY_PEM:}
     issuer: ${INTERNAL_AUTH_ISSUER:api-gateway}
-    ttl-seconds: ${INTERNAL_AUTH_TTL_SECONDS:30}
+    audience: ${INTERNAL_AUTH_AUDIENCE:vector-service}
+    ttl-seconds: ${INTERNAL_AUTH_TTL_SECONDS:15}
     clock-skew-seconds: ${INTERNAL_AUTH_CLOCK_SKEW_SECONDS:5}
+  outbound-auth:
+    # FP-S4: "none" (local/VPC) or "gcp-oidc" (Cloud Run --no-allow-unauthenticated via X-Serverless-Authorization)
+    provider: ${OUTBOUND_AUTH_PROVIDER:none}
+    gcp-audience: ${OUTBOUND_AUTH_GCP_AUDIENCE:}
+    gcp-header: ${OUTBOUND_AUTH_GCP_HEADER:X-Serverless-Authorization}
   cors:
-    # Comma-separated list of allowed frontend domains
     allowed-origins: ${APP_CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:4200,http://localhost:8000}
 
 spring:
   application:
     name: api-gateway
 
-  # Enables Virtual Threads for Tomcat and Async Tasks (automatically gains the asynchronous event loop under the hood) 
   threads:
     virtual:
       enabled: true
 
-  # Give in-flight AI generation streams up to 20 seconds to complete during container scale-down
+  # FP-S6: Align with orchestrator terminationGracePeriodSeconds (note: Cloud Run enforces 10s SIGTERM -> use Last-Event-ID for SSE resume)
   lifecycle:
-    timeout-per-shutdown-phase: 20s
+    timeout-per-shutdown-phase: ${SHUTDOWN_DRAIN_TIMEOUT:60s}
 
-  # # Spring Boot 4 Global HTTP Client Timeouts (applied to RestClient & Gateway)
-  # http:
-  #   # Enforce strict upstream connect and read timeouts
-  #   clients:
-  #     connect-timeout: 3s
-  #     read-timeout: 15s
   cloud:
-     # 1. Provide a list of the available Vector API clones
-    discovery:
-      client:
-        simple:
-          instances:
-            vector-service: # The name of our cluster
-              - uri: http://localhost:8081
-              - uri: http://localhost:8082
-              - uri: http://localhost:8083
-
-    loadbalancer:
-      configurations: health-check
-      health-check:
-        initial-delay: 1s
-        interval: 10s
-        refetch-instances: true
-        refetch-instances-interval: 10s
-        path:
-          default: /actuator/health
-
-    # 2. Tell the Virtual Thread Gateway to use the Load Balancer (lb://) to find a server in the 'vector-service' cluster
     gateway:
-      # Spring Cloud 2025.1+ (Spring Boot 4) Gateway Server WebMVC namespace
       server:
         webmvc:
           routes:
-            # 1. Long-lived AI SSE Streaming Route (No retries; streaming-safe 120s TimeLimiter)
             - id: vector_service_stream_route
               uri: ${BACKEND_SERVICE_URL:lb://vector-service}
               predicates:
                 - Path=/api/vectors/stream/**
+                - Method=GET,POST
               filters:
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
                 - RemoveRequestHeader=X-Gateway-Validated
                 - RemoveRequestHeader=X-Internal-Auth
                 - SignInternalAuth
@@ -128,13 +130,14 @@ spring:
                     id: vectorStreamCircuitBreaker
                     fallbackUri: forward:/fallback
 
-            # 2. Idempotent Read Route (GET/HEAD)
             - id: vector_service_read_route
               uri: ${BACKEND_SERVICE_URL:lb://vector-service}
               predicates:
                 - Path=/api/vectors/**
                 - Method=GET,HEAD
               filters:
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
                 - RemoveRequestHeader=X-Gateway-Validated
                 - RemoveRequestHeader=X-Internal-Auth
                 - SignInternalAuth
@@ -157,68 +160,44 @@ spring:
                       - GET
                       - HEAD
 
-            # 3. Mutating Write Route (POST/PUT/PATCH/DELETE - no automatic retries)
             - id: vector_service_mutation_route
               uri: ${BACKEND_SERVICE_URL:lb://vector-service}
               predicates:
                 - Path=/api/vectors/**
                 - Method=POST,PUT,PATCH,DELETE
               filters:
-                  # ZERO-TRUST: Strip any spoofed validation headers sent by external attackers first!
+                # ZERO-TRUST: Strip any spoofed validation headers sent by external attackers first!
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
                 - RemoveRequestHeader=X-Gateway-Validated
                 # Automatically adds a custom header to the request before it hits your microservice!
                 # e.g., vector-service needs to know the username (logs who requested the calculation) by extracting it and passing it as a plain HTTP header.
                 - RemoveRequestHeader=X-Internal-Auth
                 - SignInternalAuth
-                # # RULE #1: [RETRY] Try 2 total times for transient network errors (502, 504), try again one more time before giving up b/c it probably was a network blip.
-                # - Retry=2,502 BAD_GATEWAY,504 GATEWAY_TIMEOUT
-                # RULE #2: [CIRCUIT BREAKER] If backend is dead, route traffic to our local /fallback endpoint (i.e., if the backend fails 50% of the time, open the circuit and return a friendly fallback message instead of making the user wait for a timeout).
+                # [CIRCUIT BREAKER] If backend is dead, route traffic to our local /fallback endpoint (i.e., if the backend fails, open the circuit and return a friendly fallback message).
                 - name: CircuitBreaker
                   args:
                     id: vectorMutationCircuitBreaker
                     fallbackUri: forward:/fallback
                     statusCodes:
                       - "500"
-                      - "502"
+                      - "502"  # BAD_GATEWAY
                       - "503"
-                      - "504"
-      # mvc:
-      #   # Enforce strict upstream connect and read timeouts
-      #   http-client:
-      #     connect-timeout: 3000
-      #     read-timeout: 15000
-      #   routes:
-      #     - id: vector_service_route
-      #       uri: ${BACKEND_SERVICE_URL:lb://vector-service} 
-      #       predicates:
-      #         - Path=/api/vectors/**
-      #       filters:
-      #         - RemoveRequestHeader=X-Gateway-Validated
-      #         - AddRequestHeader=X-Gateway-Validated, true
-      #         - Retry=2,502 BAD_GATEWAY,504 GATEWAY_TIMEOUT
-      #         - CircuitBreaker=vectorCircuitBreaker,forward:/fallback
+                      - "504"  # GATEWAY_TIMEOUT
 
-  # 3. Redis / Valkey 8 Infrastructure Integration
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      connect-timeout: 250ms
       # FAIL-FAST: Never let a hung Redis socket stall a Virtual Thread for more than 250ms
       timeout: 250ms
-      # # Enable connection pooling for Lettuce to match Virtual Thread throughput
-      # lettuce:
-      #   pool:
-      #     max-active: 64
-      #     max-idle: 16
-      #     min-idle: 8
 
-  # Cryptographic Stateless Security (Resource Server Mode)
   security:
     oauth2:
       resourceserver:
-        # Spring automatically fetches the public cryptographic keys from this URI on startup to verify that incoming JWTs were legitimately signed by your Auth Server!
         jwt:
-          # Parameterized for instant deployment to Auth0, Okta, AWS Cognito, GCP, or Azure Entra ID
           issuer-uri: ${JWT_ISSUER_URI:https://your-tenant.us.auth0.com/}
 
           # Simply paste your commercial provider's Issuer URL!
@@ -231,10 +210,13 @@ spring:
           # OR if connecting to a local Spring Authorization Server:
           # jwk-set-uri: http://localhost:9000/oauth2/jwks
 
-# ==========================================
-# RESILIENCE4J CIRCUIT BREAKER CONFIG
-# ==========================================
-# RULE #3: [TIMEOUT] if the backend takes longer than 15 seconds, kill the connection.
+          audiences:
+            - ${JWT_AUDIENCE:https://api.lyriastudio.ai}
+          jws-algorithms:
+            - RS256
+            - ES256
+
+# [TIMEOUT] if the backend takes longer than 15 seconds, kill the connection.
 resilience4j:
   circuitbreaker:
     configs:
@@ -245,7 +227,7 @@ resilience4j:
         failureRateThreshold: 50
         # Wait 20 seconds before "half-opening" to see if the backend recovered
         waitDurationInOpenState: 20s
-        # Allow requests to take up to 15 seconds (Generative AI takes time)
+        # Allow requests to take up to 15 seconds
         slowCallDurationThreshold: 15s
         slowCallRateThreshold: 50
     instances:
@@ -271,39 +253,73 @@ resilience4j:
         timeoutDuration: 30s
       vectorStreamCircuitBreaker:
         timeoutDuration: 120s
-# ==========================================
-# OBSERVABILITY & DISTRIBUTED TRACING
-# ==========================================
+
 management:
   endpoint:
     health:
       probes:
-        enabled: true  # Tells the cloud if the app is booting vs fully ready to take traffic
+        enabled: true
+      show-details: never
   endpoints:
     web:
       exposure:
-        include: "health" # Expose the health endpoint
-        # include: "health,prometheus"
+        include: "health"
   tracing:
     sampling:
       # Set to 1.0 (100%) for development so every request is tracked.
       # In production with massive traffic, drop this to 0.1 (10%) or 0.01 (1%).
-      probability: ${OTEL_TRACING_SAMPLE_RATE:1.0}
-  otlp:
+      probability: ${OTEL_TRACING_SAMPLE_RATE:0.1}
+  # Spring Boot 4.1 canonical OpenTelemetry OTLP export properties (with gzip compression)
+  opentelemetry:
     tracing:
       # Export W3C traces via OTLP to the OpenTelemetry Collector (fans out to Tempo, Jaeger v2, Datadog, or Zipkin)
-      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318/v1/traces}
-      # The standard endpoint for an OpenTelemetry Collector or OTLP-compatible backend (like Zipkin)
-      # Use the exact service name defined in docker-compose.yml
-      # endpoint: ${ZIPKIN_URL:http://zipkin:4318/v1/traces}
+      export:
+        otlp:
+          endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318/v1/traces}
+          compression: gzip
+          connect-timeout: 2s
+          timeout: 5s
+  # FP-S2: Export Micrometer gateway metrics to OpenTelemetry Collector
+  otlp:
+    metrics:
+      export:
+        enabled: ${OTEL_METRICS_ENABLED:true}
+        url: ${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:http://otel-collector:4318/v1/metrics}
+        step: ${OTEL_METRICS_STEP:15s}
 
-# ==========================================
-# LOG CORRELATION (MDC)
-# ==========================================
-# Gateway generates a unique traceid.
-# Automatically injects the traceId and spanId into your terminal logs! 
-# Seamlessly passes it downstream to other microservices or Node.js backend via a transparent HTTP header (allows us to track a single request across multiple microservices in a single visual dashboard).
 logging:
   pattern:
-    # Example output: INFO [api-gateway,65b8c...a3f,2f8d...c1a] Processing request...
     level: "%5p [%X{traceId:-},%X{spanId:-}]"
+
+---
+# P-M1: Local multi-port lb:// discovery & health-check polling isolated strictly to local/test profiles
+spring:
+  config:
+    activate:
+      on-profile: local | test
+  cloud:
+    discovery:
+      client:
+        simple:
+          instances:
+            vector-service:
+              - uri: http://localhost:8081
+              - uri: http://localhost:8082
+              - uri: http://localhost:8083
+    loadbalancer:
+      configurations: health-check
+      health-check:
+        initial-delay: 1s
+        interval: 10s
+        refetch-instances: true
+        refetch-instances-interval: 10s
+        path:
+          default: /actuator/health
+  # Avoid noisy failed OTLP metric pushes during offline unit tests
+  management:
+    otlp:
+      metrics:
+        export:
+          enabled: ${OTEL_METRICS_ENABLED:false}
+
+# In `docker-compose.yml`, you can set `- OTEL_METRICS_ENABLED=true` and `- OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector:4318/v1/metrics` to stream metrics into the collector locally while keeping offline `./mvnw clean test` quiet!)

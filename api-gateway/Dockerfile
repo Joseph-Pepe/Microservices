@@ -1,14 +1,12 @@
 # Dockerfile: Recipe that tells docker how to build and deploy your shipping box.
 
 # =========================================================
-# STAGE 1: BUILD (JDK 26, The Builder Machine)
+# STAGE 1: BUILD (Official Oracle JDK 27 on Oracle Linux 9)
 # =========================================================
-# Start with a lightweight Java machine (Matches modern Spring Boot)
-# '26-jdk-alpine' to enable JDK 26 JEP 516 ZGC Object Caching
-FROM eclipse-temurin:26-jdk-alpine AS builder
+FROM container-registry.oracle.com/java/jdk-no-fee-term:27-oraclelinux9 AS builder
 WORKDIR /build
 
-# Copy Maven wrapper and POM first to cache dependencies
+# Copy Maven and POM first for dependencies
 COPY mvnw .
 COPY .mvn .mvn
 COPY pom.xml .
@@ -18,31 +16,22 @@ RUN ./mvnw dependency:go-offline -B
 COPY src src
 RUN ./mvnw clean package -DskipTests
 
-# Extract Spring Boot layers (Dependencies, Spring Boot Loader, Application Code) for optimal Docker layer caching
+# Extract Spring Boot layers (Dependencies, Spring Boot Loader, Application Code)
 # This allows Docker to cache your heavy dependencies and only rebuild your actual code!
 RUN java -Djarmode=tools -jar target/*.jar extract --layers --launcher --destination extracted
 
-# ================================================================================================
-# STAGE 2: RUNTIME (Alpine JRE 26 with Project Leyden JEP 514/515/516 AOT Cache, The Shipping Box)
-# ================================================================================================
-
-FROM eclipse-temurin:26-jre-alpine
+# =========================================================
+# STAGE 2: HARDENED RUNTIME (Oracle JDK 27 + Leyden AOT)
+# =========================================================
+# Pin @sha256:<digest> in CI after verifying java -version >= 27.0.1.1
+FROM container-registry.oracle.com/java/jdk-no-fee-term:27-oraclelinux9
 WORKDIR /app
 
-# Install curl for container-native healthchecks, create non-root user, and grant ownership of /app on AWS ECS / Docker Swarm
-RUN apk add --no-cache curl && \
-    addgroup -S gatewaygroup && adduser -S gatewayuser -G gatewaygroup && \
-    chown -R gatewayuser:gatewaygroup /app
-
-# SECURITY: Create a non-root user to run the gateway. 
-# If a hacker breaches the gateway, they do not get root access to the container.
-USER gatewayuser:gatewaygroup
-
-# Copy extracted layers with non-root ownership from the builder stage in order of least-frequently changed to most-frequently changed
-COPY --chown=gatewayuser:gatewaygroup --from=builder /build/extracted/dependencies/ ./
-COPY --chown=gatewayuser:gatewaygroup --from=builder /build/extracted/spring-boot-loader/ ./
-COPY --chown=gatewayuser:gatewaygroup --from=builder /build/extracted/snapshot-dependencies/ ./
-COPY --chown=gatewayuser:gatewaygroup --from=builder /build/extracted/application/ ./
+COPY --from=builder /build/extracted/dependencies/ ./
+COPY --from=builder /build/extracted/spring-boot-loader/ ./
+COPY --from=builder /build/extracted/snapshot-dependencies/ ./
+COPY --from=builder /build/extracted/application/ ./
+COPY --from=builder /build/src/main/resources/jfr-safe.jfc /app/jfr-safe.jfc
 
 # PRE-WARM JVM ARCHIVE (AppCDS): Cuts Cloud Run / AWS cold-start time by ~50% for JDK 21
 # RUN java -XX:ArchiveClassesAtExit=application.jsa \
@@ -56,14 +45,22 @@ COPY --chown=gatewayuser:gatewaygroup --from=builder /build/extracted/applicatio
 
 # Single-step Leyden AOT training + assembly with IDENTICAL GC & object header flags as ENTRYPOINT.
 # Drives real HTTP traffic so JEP 515 profiles Tomcat, Security, GCRA Filter, Gateway MVC, Jackson, and ProblemDetail.
+
+# Single-step Project Leyden AOT training + assembly with identical GC/header flags as runtime.
+# Driving POST /api/vectors/calculateMagnitude with no live upstream triggers forward:/fallback
+# so FallbackController, ProblemDetail, and Jackson 3 are profiled without exposing /fallback publicly.
+
+# Single-step Project Leyden AOT training + assembly with IDENTICAL GC/memory/header flags as ENTRYPOINT
 RUN sh -eu -c ' \
-    java -XX:MaxRAMPercentage=75.0 \
+    java -XX:MaxRAMPercentage=60.0 \
+         -XX:MaxDirectMemorySize=128m \
          -XX:+UseZGC \
          -XX:+UseCompactObjectHeaders \
          -XX:AOTCacheOutput=application.aot \
          -Dspring.profiles.active=local \
          -Dserver.port=18080 \
          -Dmanagement.tracing.sampling.probability=0.0 \
+         -Dmanagement.otlp.metrics.export.enabled=false \
          org.springframework.boot.loader.launch.JarLauncher & \
     PID=$!; \
     READY=0; \
@@ -90,7 +87,6 @@ RUN sh -eu -c ' \
          -H "Content-Type: application/json" \
          -d "{\"x\":1.0,\"y\":2.0,\"z\":3.0}" \
          http://127.0.0.1:18080/api/vectors/calculateMagnitude; \
-    curl -sS -o /dev/null http://127.0.0.1:18080/fallback; \
     kill -TERM "$PID"; \
     STATUS=0; \
     wait "$PID" || STATUS=$?; \
@@ -99,13 +95,22 @@ RUN sh -eu -c ' \
       exit "$STATUS"; \
     fi; \
     test -s application.aot \
-'
+' && \
+    chown -R 0:10001 /app && \
+    chmod -R a-w,g+rX /app
+
+# Run as unprivileged numeric UID/GID with read-only access to /app
+USER 10001:10001
+
 # Expose the port the Gateway runs on
 EXPOSE 8080
 
 # Native container healthcheck
-HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-  CMD curl -f http://localhost:${PORT:-8080}/actuator/health/readiness || exit 1
+# HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+#   CMD curl -f http://localhost:${PORT:-8080}/actuator/health/readiness || exit 1
+
+# Use Cloud Run / Kubernetes / ECS HTTP readiness probes (/actuator/health/readiness)
+# and run the container with a read-only root filesystem (--read-only) + tmpfs /tmp.
 
 # =========================================================
 # STAGE 3: Production JVM Flags for Containers (JDK 26)
@@ -119,10 +124,14 @@ HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
 # 1. Use Container memory limits instead of host memory limits.
 # 2. Use the modern Spring Boot JarLauncher instead of a fat JAR.
 # 3. Generational ZGC reduces CPU overhead and memory footprint by splitting the heap into old/new generations (must manually enable it).
+# Safe prod profiling: jcmd 1 JFR.start settings=/app/jfr-safe.jfc duration=60s filename=/tmp/gateway.jfr
 ENTRYPOINT ["java", \
-  "-XX:MaxRAMPercentage=75.0", \
+  "-XX:MaxRAMPercentage=60.0", \
+  "-XX:MaxDirectMemorySize=128m", \
   "-XX:+UseZGC", \
   "-XX:+UseCompactObjectHeaders", \
   "-XX:AOTCache=application.aot", \
   "-XX:+ExitOnOutOfMemoryError", \
+  "-Djdk.httpclient.keepalive.timeout=15", \
+  "-Djdk.httpclient.connectionPoolSize=512", \
   "org.springframework.boot.loader.launch.JarLauncher"]
