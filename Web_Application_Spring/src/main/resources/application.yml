@@ -1,45 +1,80 @@
 server:
   port: ${PORT:${SERVER_PORT:8081}}
+  shutdown: graceful
+  max-http-request-header-size: 8KB
+  http2:
+    enabled: true
+  tomcat:
+    max-connections: 20000
+    accept-count: 2000
+    # Strictly higher than api-gateway's jdk.httpclient.keepalive.timeout=15s to prevent half-closed 502 races
+    keep-alive-timeout: 60000
+    connection-timeout: 5000
+    max-http-form-post-size: 1MB
+    max-swallow-size: 1MB
+    max-keep-alive-requests: 1000
 
 app:
   internal-auth:
+    key-id: ${INTERNAL_AUTH_KEY_ID:v1}
     secret: ${INTERNAL_AUTH_SECRET:dev-only-internal-auth-hmac-secret-key-change-in-prod-32bytes!}
+    secret-file: ${INTERNAL_AUTH_SECRET_FILE:}
+    previous-key-id: ${INTERNAL_AUTH_PREVIOUS_KEY_ID:v0}
+    previous-secret: ${INTERNAL_AUTH_PREVIOUS_SECRET:}
+    ed25519:
+      key-id: ${INTERNAL_AUTH_ED25519_KEY_ID:}
+      public-key-pem: ${INTERNAL_AUTH_ED25519_PUBLIC_KEY_PEM:}
+      public-key-file: ${INTERNAL_AUTH_ED25519_PUBLIC_KEY_FILE:}
+      previous-public-key-pem: ${INTERNAL_AUTH_ED25519_PREVIOUS_PUBLIC_KEY_PEM:}
     expected-issuer: ${INTERNAL_AUTH_ISSUER:api-gateway}
+    expected-audience: ${INTERNAL_AUTH_AUDIENCE:vector-service}
     max-ttl-seconds: ${INTERNAL_AUTH_MAX_TTL_SECONDS:60}
     clock-skew-seconds: ${INTERNAL_AUTH_CLOCK_SKEW_SECONDS:5}
 
 spring:
-  # 1. OPT-IN TO VIRTUAL THREADS: Matches the Gateway's internal scale
+  application:
+    name: vector-service
+
   threads:
     virtual:
       enabled: true
 
+  lifecycle:
+    timeout-per-shutdown-phase: ${SHUTDOWN_DRAIN_TIMEOUT:30s}
+
   datasource:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/vector_db}
     username: ${SPRING_DATASOURCE_USERNAME:postgres}
-    password: ${SPRING_DATASOURCE_PASSWORD:your_super_secret_password}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
     driver-class-name: org.postgresql.Driver
-
-     # 2. HIKARICP POOL OPTIMIZATION: Prevents Virtual Thread context starvation
     hikari:
-      maximum-pool-size: 50
-      minimum-idle: 10
-      idle-timeout: 30000
+      # Sized for 2 vCPU pods (avoids Postgres max_connections exhaustion across horizontally scaled clones)
+      maximum-pool-size: ${HIKARI_MAX_POOL_SIZE:15}
+      minimum-idle: ${HIKARI_MIN_IDLE:5}
+      connection-timeout: 3000
+      idle-timeout: 300000
+      max-lifetime: 1500000
+      keepalive-time: 300000
       pool-name: VectorHikariCP
+
+  flyway:
+    enabled: ${FLYWAY_ENABLED:true}
+    baseline-on-migrate: true
+
   jpa:
     open-in-view: false
     hibernate:
-      ddl-auto: update # This tells Hibernate to automatically create your database tables based on your Java code!
-    show-sql: ${JPA_SHOW_SQL:true} # Prints the SQL Hibernate generates to your terminal so you can see the magic
-    properties:
+      ddl-auto: ${JPA_DDL_AUTO:validate} # update: tells Hibernate to automatically create your database tables based on your Java code!
+    show-sql: ${JPA_SHOW_SQL:false}      # true: prints the SQL Hibernate generates to your terminal so you can see the magic
+    properties:  
       hibernate:
-        format_sql: true
+        format_sql: false
 
 springdoc:
   api-docs:
-    enabled: ${SPRINGDOC_ENABLED:true}
+    enabled: ${SPRINGDOC_ENABLED:false}
   swagger-ui:
-    enabled: ${SPRINGDOC_ENABLED:true}
+    enabled: ${SPRINGDOC_ENABLED:false}
 
 # Resilience4j MUST be at the root level (all the way to the left), not inside 'spring'
 management:
@@ -47,30 +82,61 @@ management:
     health:
       probes:
         enabled: true
+      show-details: never
   endpoints:
     web:
       exposure:
         include: "health"
+  tracing:
+    sampling:
+      probability: ${OTEL_TRACING_SAMPLE_RATE:0.1}
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://otel-collector:4318/v1/traces}
+          compression: gzip
+          connect-timeout: 2s
+          timeout: 5s
+  otlp:
+    metrics:
+      export:
+        enabled: ${OTEL_METRICS_ENABLED:true}
+        url: ${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:http://otel-collector:4318/v1/metrics}
+        step: ${OTEL_METRICS_STEP:15s}
 
-resilience4j.circuitbreaker:
-  instances:
-    vectorMathService:              # Must match the 'name' attribute in @CircuitBreaker annotation!
-      slidingWindowSize: 10         # Check the last 10 requests
-      failureRateThreshold: 50      # If 50% (3+ out of 5) of them fail, TRIP THE BREAKER!
-      waitDurationInOpenState: 5000ms # Stay open (blocking traffic) for 5 seconds before trying again.
-      permittedNumberOfCallsInHalfOpenState: 2 # Let 2 test requests in to see if the server recovered
+resilience4j:
+  circuitbreaker:
+    instances:
+      vectorDbService:                             # Must match the 'name' attribute in @CircuitBreaker annotation!
+        slidingWindowSize: 10                      # Check the last 10 requests
+        failureRateThreshold: 50                   # If 50% (3+ out of 5) of them fail, TRIP THE BREAKER!
+        waitDurationInOpenState: 5s                # Stay open (blocking traffic) for 5 seconds before trying again.
+        permittedNumberOfCallsInHalfOpenState: 2   # Let 2 test requests in to see if the server recovered
+        ignoreExceptions:
+          - java.lang.IllegalArgumentException
+
+logging:
+  pattern:
+    level: "%5p [%X{traceId:-},%X{spanId:-}]"
 
 # Separator ( --- ) separates the document from the prod-only version to override. 
 ---
 spring:
   config:
     activate:
-      on-profile: prod
-  jpa:
-    show-sql: false
+      on-profile: local | test
+  datasource:
+    password: ${SPRING_DATASOURCE_PASSWORD:local-dev-postgres-password} # your_super_secret_password
 
 springdoc:
   api-docs:
-    enabled: ${SPRINGDOC_ENABLED:false}
+    enabled: ${SPRINGDOC_ENABLED:true}
   swagger-ui:
-    enabled: ${SPRINGDOC_ENABLED:false}
+    enabled: ${SPRINGDOC_ENABLED:true}
+
+management:
+  otlp:
+    metrics:
+      export:
+        enabled: ${OTEL_METRICS_ENABLED:false}

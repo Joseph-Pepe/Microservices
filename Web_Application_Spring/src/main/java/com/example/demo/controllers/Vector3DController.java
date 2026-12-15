@@ -1,14 +1,23 @@
 package com.example.demo.controllers;
-import org.springframework.web.bind.annotation.*;
 
 import com.example.demo.model.Vector3D;
-import com.example.demo.model.VectorCalculation;
+import com.example.demo.model.VectorCalculationResponse;
 import com.example.demo.model.VectorPair;
+import com.example.demo.security.InternalAuthTokenVerifier;
+import com.example.demo.security.InternalAuthTokenVerifier.InternalPrincipal;
 import com.example.demo.services.Vector3DService;
 import io.swagger.v3.oas.annotations.tags.Tag;
-
-
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
+import org.springframework.data.domain.Page;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 
@@ -26,11 +35,11 @@ import java.util.List;
         );
     }
 */
-@RestController 
-@RequestMapping("api/vectors")
-@Tag(name = "Vector Mathematics API", description = "Endpoints for 3D vector operations and calculations") // used to customize the documentation for this API in swagger.
+@RestController
+@RequestMapping("/api/vectors")
+@Tag(name = "Vector Mathematics API", description = "Endpoints for 3D vector operations and calculations")
 public class Vector3DController {
-    
+
     // 1. Declare the service as a final variable (i.e., hires our new service).
     private final Vector3DService vectorService;
 
@@ -47,11 +56,12 @@ public class Vector3DController {
     // Add Vectors
     // curl -X POST http://localhost:8080/api/vectors/addVectors -H "Content-Type: application/json" -d "{\"v1\": {\"x\": 1.0, \"y\": 2.0, \"z\": 3.0}, \"v2\": {\"x\": 4.0, \"y\": 5.0, \"z\": 6.0}}"
     @PostMapping("/addVectors")
-    public Vector3D addVectors( // Gives SpringDoc's documentation engine a hint on how to serialize a record into the Open API (Swagger) specification.
-                                @io.swagger.v3.oas.annotations.parameters.RequestBody(
-                                    description = "Pair of 3D vectors to add together",
-                                    required = true
-                                ) @Valid @RequestBody VectorPair vPair) {  // @Valid means check the rules in VectorPair before letting this data inside.
+    public Vector3D addVectors(
+            // Gives SpringDoc's documentation engine a hint on how to serialize a record into the Open API (Swagger) specification.
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(
+                    description = "Pair of 3D vectors to add together",
+                    required = true
+            ) @Valid @RequestBody VectorPair vPair) { // @Valid means check the rules in VectorPair before letting this data inside.
         // 3. The Controller just delegates the work to the Service!
         return vectorService.addVectors(vPair);
     }
@@ -59,11 +69,13 @@ public class Vector3DController {
     // Scale a Vector
     // curl -X POST http://localhost:8080/api/vectors/scale/3 -H "Content-Type: application/json" -d "{\"x\": 1.0, \"y\": 2.0, \"z\": 3.0}"
     @PostMapping("/scale/{factor}")
-    public Vector3D scaleVector(@io.swagger.v3.oas.annotations.parameters.RequestBody(
-                                    description = "Scales a 3D vector",
-                                    required = true
-                                ) @RequestBody Vector3D vector, @PathVariable double factor) {
-       return vectorService.scaleVector(vector, factor);
+    public Vector3D scaleVector(
+            @io.swagger.v3.oas.annotations.parameters.RequestBody(
+                    description = "Scales a 3D vector",
+                    required = true
+            ) @Valid @RequestBody Vector3D vector,
+            @PathVariable double factor) {
+        return vectorService.scaleVector(vector, factor);
     }
 
     // Calculate Magnitude & SAVE to the database
@@ -73,25 +85,49 @@ public class Vector3DController {
     @PostMapping("/calculateMagnitude")
     public double calculateMagnitude(
             @io.swagger.v3.oas.annotations.parameters.RequestBody(
-                description = "3D vector's magnitude",
-                required = true
-            ) @RequestBody Vector3D vector) {
-        
+                    description = "3D vector's magnitude",
+                    required = true
+            ) @Valid @RequestBody Vector3D vector,
+            HttpServletRequest request) {
+        InternalPrincipal principal = resolvePrincipal(request);
+
         // If the code reaches this line, the GatewaySecurityFilter already approved it. Drops unauthorized traffic at the servlet layer, saving spring the effort of routing it to a controller.
-        return vectorService.calculateMagnitude(vector);
+        return vectorService.calculateMagnitude(vector, principal.subject());
     }
 
     // Let the user view the database history!
     // curl -v -u "Authorization: Bearer mock-test-token" http://localhost:8080/api/vectors/history
     @GetMapping("/history")
-    public List<VectorCalculation> getCalculationHistory() {
-        return vectorService.getCalculationHistory();
+    public ResponseEntity<List<VectorCalculationResponse>> getCalculationHistory(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size,
+            HttpServletRequest request) {
+        InternalPrincipal principal = resolvePrincipal(request);
+        Page<VectorCalculationResponse> slice = vectorService.getCalculationHistory(
+                principal.subject(), principal.isAdmin(), page, size);
+
+        return ResponseEntity.ok()
+                .header("X-Page", String.valueOf(slice.getNumber()))
+                .header("X-Page-Size", String.valueOf(slice.getSize()))
+                .header("X-Total-Elements", String.valueOf(slice.getTotalElements()))
+                .body(slice.getContent());
     }
 
     // 4. Search history by ID
     // curl -v -u "Authorization: Bearer mock-test-token" "http://localhost:8080/api/vectors/search?keyword=1"
     @GetMapping("/search")
-    public List<VectorCalculation> searchHistoryById(@RequestParam("keyword") String keyword) {
-        return vectorService.searchHistoryById(keyword);
+    public List<VectorCalculationResponse> searchHistoryById(
+            @RequestParam("keyword") String keyword,
+            HttpServletRequest request) {
+        InternalPrincipal principal = resolvePrincipal(request);
+        return vectorService.searchHistoryById(keyword, principal.subject(), principal.isAdmin());
+    }
+
+    private static InternalPrincipal resolvePrincipal(HttpServletRequest request) {
+        Object attr = request.getAttribute(InternalAuthTokenVerifier.PRINCIPAL_ATTRIBUTE);
+        if (attr instanceof InternalPrincipal principal) {
+            return principal;
+        }
+        throw new IllegalStateException("Missing authenticated InternalPrincipal attribute");
     }
 }

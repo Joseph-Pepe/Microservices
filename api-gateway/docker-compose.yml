@@ -116,19 +116,27 @@ services:
       dockerfile: Dockerfile
     mem_limit: 1g
     cpus: "2.0"
+    read_only: true
+    tmpfs:
+      - /tmp
     ports:
       - "127.0.0.1:8081:8081"
     environment:
       - SERVER_PORT=8081
-      - REDIS_URL=redis://:${VALKEY_PASSWORD:-local-dev-valkey-password-change-me}@valkey:6379
+      - SPRING_PROFILES_ACTIVE=${SPRING_PROFILES_ACTIVE:-local}
       - INTERNAL_AUTH_SECRET=${INTERNAL_AUTH_SECRET:-dev-only-internal-auth-hmac-secret-key-change-in-prod-32bytes!}
       - INTERNAL_AUTH_ISSUER=api-gateway
+      - INTERNAL_AUTH_AUDIENCE=vector-service
       - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres-db:5432/lyria
       - SPRING_DATASOURCE_USERNAME=${POSTGRES_USER:-postgres}
       - SPRING_DATASOURCE_PASSWORD=${POSTGRES_PASSWORD:-local-dev-postgres-password}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318/v1/traces
+      - OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector:4318/v1/metrics
+      - OTEL_TRACING_SAMPLE_RATE=1.0
+      - OTEL_METRICS_ENABLED=true
     depends_on:
-      - valkey
       - postgres-db
+      - otel-collector
     networks:
       - lyria-network
 

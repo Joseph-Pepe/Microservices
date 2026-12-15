@@ -9,11 +9,19 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.jspecify.annotations.NonNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * THE ZERO-TRUST PERIMETER FILTER
@@ -22,28 +30,31 @@ import java.nio.charset.StandardCharsets;
  * can access this microservice unless it carries the Gateway's stamp of approval.
  */
 
-// Rejects missing X-Internal-Auth (including legacy X-Gateway-Validated: true alone) with 403 Forbidden, rejects forged/tampered/expired X-Internal-Auth with 401 Unauthorized, and exposes /actuator/health, /swagger-ui, and /v3/api-docs.
 @Component
 public class GatewaySecurityFilter extends OncePerRequestFilter {
 
     private static final Logger log = LoggerFactory.getLogger(GatewaySecurityFilter.class);
+
     private final InternalAuthTokenVerifier tokenVerifier;
+    private final JsonMapper jsonMapper;
+    private final boolean apiDocsEnabled;
+    private final boolean swaggerUiEnabled;
 
-    public GatewaySecurityFilter(InternalAuthTokenVerifier tokenVerifier) {
+    @Autowired
+    public GatewaySecurityFilter(
+            InternalAuthTokenVerifier tokenVerifier,
+            JsonMapper jsonMapper,
+            @Value("${springdoc.api-docs.enabled:false}") boolean apiDocsEnabled,
+            @Value("${springdoc.swagger-ui.enabled:false}") boolean swaggerUiEnabled) {
         this.tokenVerifier = tokenVerifier;
+        this.jsonMapper = (jsonMapper != null) ? jsonMapper : JsonMapper.builder().build();
+        this.apiDocsEnabled = apiDocsEnabled;
+        this.swaggerUiEnabled = swaggerUiEnabled;
     }
-
-    @org.springframework.beans.factory.annotation.Value("${springdoc.api-docs.enabled:true}")
-    private boolean apiDocsEnabled;
-
-    @org.springframework.beans.factory.annotation.Value("${springdoc.swagger-ui.enabled:true}")
-    private boolean swaggerUiEnabled;
-
 
     @Override
     protected boolean shouldNotFilter(@NonNull HttpServletRequest request) {
         String path = request.getRequestURI();
-        // 1. ALLOW LIST: Let Swagger/OpenAPI internal documentation bypass the filter! Otherwise, you won't be able to view your own API docs locally.
         return (swaggerUiEnabled && path.startsWith("/swagger-ui"))
                 || (apiDocsEnabled && path.startsWith("/v3/api-docs"))
                 || "/actuator/health".equals(path)
@@ -56,12 +67,10 @@ public class GatewaySecurityFilter extends OncePerRequestFilter {
             @NonNull HttpServletResponse response,
             @NonNull FilterChain filterChain) throws ServletException, IOException {
 
-        // 2. THE PERIMETER CHECK: Intercept Gateway Secret Header
         String internalAuthToken = request.getHeader(InternalAuthTokenVerifier.HEADER_NAME);
-
-        // 3. THE DROP: If it's missing or false, drop the connection immediately! Reject unvalidated requests immediately
         if (internalAuthToken == null || internalAuthToken.isBlank()) {
-            writeError(
+            writeProblem(
+                    request,
                     response,
                     HttpServletResponse.SC_FORBIDDEN,
                     "Forbidden",
@@ -71,14 +80,30 @@ public class GatewaySecurityFilter extends OncePerRequestFilter {
         }
 
         try {
-            InternalPrincipal principal = tokenVerifier.verify(internalAuthToken);
-            request.setAttribute(InternalAuthTokenVerifier.PRINCIPAL_ATTRIBUTE, principal);
+            InternalPrincipal principal = tokenVerifier.verify(
+                    internalAuthToken,
+                    request.getMethod(),
+                    request.getRequestURI()
+            );
 
-            // 4. PROGRESS: If the header is valid, let the request through to the Controller! Forward to target controller mapping
+            // Defense-in-depth (VS-H1): anonymous gateway tokens are only permitted on GET /api/vectors/ping
+            if ("anonymous".equals(principal.subject()) && !isPublicPing(request)) {
+                writeProblem(
+                        request,
+                        response,
+                        HttpServletResponse.SC_FORBIDDEN,
+                        "Forbidden",
+                        "Authenticated user principal is required for this endpoint."
+                );
+                return;
+            }
+
+            request.setAttribute(InternalAuthTokenVerifier.PRINCIPAL_ATTRIBUTE, principal);
             filterChain.doFilter(request, response);
         } catch (InvalidInternalAuthException e) {
             log.warn("Rejected invalid X-Internal-Auth token on '{}': {}", request.getRequestURI(), e.getMessage());
-            writeError(
+            writeProblem(
+                    request,
                     response,
                     HttpServletResponse.SC_UNAUTHORIZED,
                     "Unauthorized",
@@ -87,11 +112,29 @@ public class GatewaySecurityFilter extends OncePerRequestFilter {
         }
     }
 
-    private static void writeError(HttpServletResponse response, int status, String error, String message) throws IOException {
+    private static boolean isPublicPing(HttpServletRequest request) {
+        return HttpMethod.GET.matches(request.getMethod())
+                && "/api/vectors/ping".equals(request.getRequestURI());
+    }
+
+    private void writeProblem(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            int status,
+            String title,
+            String detail) throws IOException {
         response.setStatus(status);
-        response.setContentType("application/json");
+        response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-        String sanitizedMessage = message.replace("\"", "\\\"");
-        response.getWriter().write("{\"error\": \"%s\", \"message\": \"%s\"}".formatted(error, sanitizedMessage));
+
+        Map<String, Object> problem = new LinkedHashMap<>();
+        problem.put("type", "about:blank");
+        problem.put("title", title);
+        problem.put("error", title);
+        problem.put("status", status);
+        problem.put("detail", detail);
+        problem.put("instance", request.getRequestURI());
+        problem.put("timestamp", Instant.now().toString());
+        response.getWriter().write(jsonMapper.writeValueAsString(problem));
     }
 }
