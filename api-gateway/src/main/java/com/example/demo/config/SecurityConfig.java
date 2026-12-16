@@ -99,7 +99,7 @@ public class SecurityConfig {
                         .dispatcherTypeMatchers(DispatcherType.FORWARD, DispatcherType.ERROR).permitAll()
                         .requestMatchers("/actuator/health/**").permitAll()
                         .requestMatchers("/api/vectors/ping").permitAll()
-                        .requestMatchers("/api/vectors/**").authenticated()
+                        .requestMatchers("/api/vectors/**", "/api/v1/**").authenticated()
                         .anyRequest().denyAll()
                 )
                 .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))

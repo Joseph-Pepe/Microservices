@@ -46,7 +46,8 @@ public abstract class InternalAuthFilterFunctions {
             List<String> roles = resolveRoles(authentication);
             String httpMethod = request.method().name();
             String requestPath = request.uri().getPath();
-            String signedToken = beans.tokenService().mintToken(subject, roles, null, httpMethod, requestPath);
+            String targetAudience = requestPath.startsWith("/api/v1/") ? "lyria-studio" : "vector-service";
+            String signedToken = beans.tokenService().mintToken(subject, roles, targetAudience, httpMethod, requestPath);
             URI targetUri = resolveTargetUri(request);
 
             return ServerRequest.from(request)

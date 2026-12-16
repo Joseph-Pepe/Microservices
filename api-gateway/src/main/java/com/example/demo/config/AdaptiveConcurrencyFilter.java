@@ -178,8 +178,11 @@ public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
         return false;
     }
 
+    // Include Lyria 3 binary audio stream in the TTFB stream partition & weighted GCRA cost
     private static boolean isStreamUri(String uri) {
-        return "/api/vectors/stream".equals(uri) || uri.startsWith("/api/vectors/stream/");
+        return "/api/vectors/stream".equals(uri)
+               || uri.startsWith("/api/vectors/stream/")
+               || "/api/v1/lyria/generate-stream".equals(uri);
     }
 
     public AdaptiveConcurrencyLimiter getRestLimiter() {

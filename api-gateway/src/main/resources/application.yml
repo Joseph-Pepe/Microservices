@@ -184,6 +184,61 @@ spring:
                       - "502"  # BAD_GATEWAY
                       - "503"
                       - "504"  # GATEWAY_TIMEOUT
+                      
+            - id: lyria_stream_route
+              uri: ${LYRIA_SERVICE_URL:http://localhost:8000}
+              predicates:
+                - Path=/api/v1/lyria/generate-stream
+                - Method=POST
+              filters:
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
+                - RemoveRequestHeader=X-Gateway-Validated
+                - RemoveRequestHeader=X-Internal-Auth
+                - SignInternalAuth
+                - name: CircuitBreaker
+                  args:
+                    id: vectorStreamCircuitBreaker
+                    fallbackUri: forward:/fallback
+
+            - id: lyria_read_route
+              uri: ${LYRIA_SERVICE_URL:http://localhost:8000}
+              predicates:
+                - Path=/api/v1/**
+                - Method=GET,HEAD
+              filters:
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
+                - RemoveRequestHeader=X-Gateway-Validated
+                - RemoveRequestHeader=X-Internal-Auth
+                - SignInternalAuth
+                - name: CircuitBreaker
+                  args:
+                    id: vectorReadCircuitBreaker
+                    fallbackUri: forward:/fallback
+                    statusCodes: ["500", "502", "503", "504"]
+                - name: Retry
+                  args:
+                    retries: 2
+                    statuses: [BAD_GATEWAY, GATEWAY_TIMEOUT]
+                    methods: [GET, HEAD]
+
+            - id: lyria_mutation_route
+              uri: ${LYRIA_SERVICE_URL:http://localhost:8000}
+              predicates:
+                - Path=/api/v1/**
+                - Method=POST,PUT,PATCH,DELETE
+              filters:
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
+                - RemoveRequestHeader=X-Gateway-Validated
+                - RemoveRequestHeader=X-Internal-Auth
+                - SignInternalAuth
+                - name: CircuitBreaker
+                  args:
+                    id: vectorMutationCircuitBreaker
+                    fallbackUri: forward:/fallback
+                    statusCodes: ["500", "502", "503", "504"]
 
   data:
     redis:
