@@ -104,4 +104,28 @@ class AdaptiveConcurrencyLimiterTest {
         assertThat(shed.get()).isEqualTo(46);
         assertThat(limiter.getInFlight()).isZero();
     }
+
+    @Test
+    void testPriorityThresholds_shouldShedP2At70PercentP1At85PercentAndProtectP0To100Percent() {
+        var limiter = new AdaptiveConcurrencyLimiter("rest", 10, 1, 64, 1.5, 500L, 2, 0.70, 0.85);
+
+        // Fill 7 slots (70% of 10): P2 effectiveLimit=7, P1 effectiveLimit=8, P0 effectiveLimit=10
+        for (int i = 0; i < 7; i++) {
+            assertThat(limiter.tryAcquire(RequestPriority.P2_SHEDDABLE).admitted()).isTrue();
+        }
+        // At 70%: P2 shed, P1 admitted (slot 8)
+        assertThat(limiter.tryAcquire(RequestPriority.P2_SHEDDABLE).admitted()).isFalse();
+        assertThat(limiter.getTotalShed(RequestPriority.P2_SHEDDABLE)).isEqualTo(1L);
+        assertThat(limiter.tryAcquire(RequestPriority.P1_STANDARD).admitted()).isTrue();
+
+        // At 80% (inFlight=8 == floor(10 * 0.85)): P1 shed, P0 admitted (slots 9 and 10)
+        assertThat(limiter.tryAcquire(RequestPriority.P1_STANDARD).admitted()).isFalse();
+        assertThat(limiter.getTotalShed(RequestPriority.P1_STANDARD)).isEqualTo(1L);
+        assertThat(limiter.tryAcquire(RequestPriority.P0_CRITICAL).admitted()).isTrue();
+        assertThat(limiter.tryAcquire(RequestPriority.P0_CRITICAL).admitted()).isTrue();
+
+        // At 100% (inFlight=10): even P0 shed
+        assertThat(limiter.tryAcquire(RequestPriority.P0_CRITICAL).admitted()).isFalse();
+        assertThat(limiter.getTotalShed(RequestPriority.P0_CRITICAL)).isEqualTo(1L);
+    }
 }

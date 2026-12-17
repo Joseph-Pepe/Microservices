@@ -2,6 +2,7 @@ package com.example.demo.config;
 
 import com.example.demo.resilience.AdaptiveConcurrencyLimiter;
 import com.example.demo.resilience.AdaptiveConcurrencyLimiter.AdmissionResult;
+import com.example.demo.resilience.RequestPriority;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
@@ -14,6 +15,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.web.cors.CorsUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.json.JsonMapper;
@@ -23,7 +29,10 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
@@ -82,12 +91,14 @@ public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
 
         boolean isStreamRoute = isStreamUri(request.getRequestURI());
         AdaptiveConcurrencyLimiter limiter = isStreamRoute ? streamLimiter : restLimiter;
-        AdmissionResult admission = limiter.tryAcquire();
+        RequestPriority priority = resolvePriority(SecurityContextHolder.getContext().getAuthentication());
+        AdmissionResult admission = limiter.tryAcquire(priority);
 
         if (!admission.admitted()) {
             int retryAfter = limiter.getRetryAfterSeconds();
-            log.warn("Shedding load on partition '{}' for '{}' (inFlight={}, limit={}, retryAfter={}s)",
-                    limiter.getPartitionName(), request.getRequestURI(), admission.inFlight(), admission.limit(), retryAfter);
+            log.warn("Shedding {} load on partition '{}' for '{}' (inFlight={}, effectiveLimit={}, retryAfter={}s)",
+                    priority, limiter.getPartitionName(), request.getRequestURI(),
+                    admission.inFlight(), admission.limit(), retryAfter);
 
             response.setStatus(HttpStatus.SERVICE_UNAVAILABLE.value());
             response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
@@ -109,6 +120,7 @@ public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
             if (exposeDebugHeaders) {
                 problem.put("concurrencyLimit", admission.limit());
                 problem.put("inFlight", admission.inFlight());
+                problem.put("priority", priority.metricTag());
             }
 
             response.getWriter().write(jsonMapper.writeValueAsString(problem));
@@ -138,7 +150,6 @@ public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
             throw ex;
         } finally {
             long endNanos = System.nanoTime();
-            // P-C2: On SSE streams, measure Time-To-First-Byte (queueing + prefill latency) instead of full 120s generation length
             long measuredRttNanos = (streamTimingResponse != null && streamTimingResponse.hasFirstByte())
                     ? (streamTimingResponse.getFirstByteNanos() - startNanos)
                     : (endNanos - startNanos);
@@ -157,6 +168,47 @@ public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
                 limiter.releaseIgnored();
             }
         }
+    }
+
+    /**
+     * Strictly server-derived priority from verified edge JWT Authentication (never reads client headers).
+     */
+    static RequestPriority resolvePriority(Authentication authentication) {
+        if (authentication == null
+                || !authentication.isAuthenticated()
+                || authentication instanceof AnonymousAuthenticationToken) {
+            return RequestPriority.P2_SHEDDABLE;
+        }
+
+        Set<String> roles = new LinkedHashSet<>();
+        if (authentication instanceof JwtAuthenticationToken jwtAuth) {
+            List<String> jwtRoles = jwtAuth.getToken().getClaimAsStringList("roles");
+            if (jwtRoles != null) {
+                roles.addAll(jwtRoles);
+            }
+            String plan = jwtAuth.getToken().getClaimAsString("plan");
+            if (plan != null && !plan.isBlank()) {
+                roles.add("PLAN_" + plan.trim().toUpperCase());
+            }
+        }
+        for (GrantedAuthority authority : authentication.getAuthorities()) {
+            if (authority.getAuthority() != null && !authority.getAuthority().isBlank()) {
+                roles.add(authority.getAuthority());
+            }
+        }
+
+        if (roles.contains("ROLE_ADMIN")
+                || roles.contains("ROLE_ENTERPRISE")
+                || roles.contains("PLAN_ENTERPRISE")) {
+            return RequestPriority.P0_CRITICAL;
+        }
+        if (roles.contains("ROLE_FREE")
+                || roles.contains("ROLE_BULK")
+                || roles.contains("ROLE_BATCH")
+                || roles.contains("PLAN_FREE")) {
+            return RequestPriority.P2_SHEDDABLE;
+        }
+        return RequestPriority.P1_STANDARD;
     }
 
     private static boolean isClientDisconnect(Throwable ex) {
@@ -178,11 +230,10 @@ public class AdaptiveConcurrencyFilter extends OncePerRequestFilter {
         return false;
     }
 
-    // Include Lyria 3 binary audio stream in the TTFB stream partition & weighted GCRA cost
     private static boolean isStreamUri(String uri) {
         return "/api/vectors/stream".equals(uri)
-               || uri.startsWith("/api/vectors/stream/")
-               || "/api/v1/lyria/generate-stream".equals(uri);
+                || uri.startsWith("/api/vectors/stream/")
+                || "/api/v1/lyria/generate-stream".equals(uri);
     }
 
     public AdaptiveConcurrencyLimiter getRestLimiter() {

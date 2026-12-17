@@ -1,6 +1,7 @@
 package com.example.demo.config;
 
 import com.example.demo.resilience.AdaptiveConcurrencyLimiter;
+import com.example.demo.resilience.RequestPriority;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Tags;
@@ -41,6 +42,14 @@ public class GatewayMetricsConfig {
                         .description("Total requests shed (503) by adaptive concurrency limiter")
                         .tags(tags)
                         .register(registry);
+
+                for (RequestPriority priority : RequestPriority.values()) {
+                    FunctionCounter.builder("gateway.concurrency.shed.priority", limiter,
+                                    l -> (double) l.getTotalShed(priority))
+                            .description("Total requests shed (503) per partition and priority tier")
+                            .tags("partition", limiter.getPartitionName(), "priority", priority.metricTag())
+                            .register(registry);
+                }
             }
 
             FunctionCounter.builder("gateway.concurrency.client.aborts", concurrencyFilter,

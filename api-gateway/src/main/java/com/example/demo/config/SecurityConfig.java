@@ -149,18 +149,24 @@ public class SecurityConfig {
             @Value("${app.adaptive-concurrency.rest.rtt-tolerance:1.5}") double restTolerance,
             @Value("${app.adaptive-concurrency.rest.window-ms:500}") long restWindowMs,
             @Value("${app.adaptive-concurrency.rest.retry-after-seconds:2}") int restRetryAfter,
+            @Value("${app.adaptive-concurrency.rest.p2-shed-threshold:0.70}") double restP2Threshold,
+            @Value("${app.adaptive-concurrency.rest.p1-shed-threshold:0.85}") double restP1Threshold,
             @Value("${app.adaptive-concurrency.stream.initial-limit:256}") int streamInitialLimit,
             @Value("${app.adaptive-concurrency.stream.min-limit:8}") int streamMinLimit,
             @Value("${app.adaptive-concurrency.stream.max-limit:2048}") int streamMaxLimit,
             @Value("${app.adaptive-concurrency.stream.rtt-tolerance:2.0}") double streamTolerance,
             @Value("${app.adaptive-concurrency.stream.window-ms:2000}") long streamWindowMs,
             @Value("${app.adaptive-concurrency.stream.retry-after-seconds:5}") int streamRetryAfter,
+            @Value("${app.adaptive-concurrency.stream.p2-shed-threshold:0.70}") double streamP2Threshold,
+            @Value("${app.adaptive-concurrency.stream.p1-shed-threshold:0.85}") double streamP1Threshold,
             JsonMapper jsonMapper) {
 
         var restLimiter = new AdaptiveConcurrencyLimiter(
-                "rest", restInitialLimit, restMinLimit, restMaxLimit, restTolerance, restWindowMs, restRetryAfter);
+                "rest", restInitialLimit, restMinLimit, restMaxLimit, restTolerance,
+                restWindowMs, restRetryAfter, restP2Threshold, restP1Threshold);
         var streamLimiter = new AdaptiveConcurrencyLimiter(
-                "stream", streamInitialLimit, streamMinLimit, streamMaxLimit, streamTolerance, streamWindowMs, streamRetryAfter);
+                "stream", streamInitialLimit, streamMinLimit, streamMaxLimit, streamTolerance,
+                streamWindowMs, streamRetryAfter, streamP2Threshold, streamP1Threshold);
 
         return new AdaptiveConcurrencyFilter(enabled, exposeConcurrencyDebugHeaders, restLimiter, streamLimiter, jsonMapper);
     }
@@ -199,7 +205,7 @@ public class SecurityConfig {
         var configuration = new CorsConfiguration();
         configuration.setAllowedOrigins(List.of(allowedOrigins));
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"));
-        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "traceparent"));
+        configuration.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "traceparent", "Idempotency-Key"));
 
         List<String> exposedHeaders = new ArrayList<>(List.of(
                 "X-RateLimit-Limit",

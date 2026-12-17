@@ -780,6 +780,68 @@ class GatewaySecurityAndRateLimitTests {
                 .jsonPath("$.timestamp").exists();
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void testPriorityLoadShedding_shouldProtectP0OverP1AndP2AndIgnoreSpoofedXPriorityHeader() throws Exception {
+        doReturn(9L).when(redisTemplate).execute(any(RedisScript.class), anyList(), any(), any());
+
+        // Set rest limit=10 -> P2 cap=7 (70%), P1 cap=8 (85%), P0 cap=10 (100%)
+        adaptiveConcurrencyFilter.getRestLimiter().overrideLimitForTesting(10);
+        slowSlotsOccupiedLatch = new CountDownLatch(7);
+        releaseSlowRequestsLatch = new CountDownLatch(1);
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var heldFutures = IntStream.range(0, 7)
+                    .mapToObj(i -> executor.submit(() ->
+                            webClient.post().uri("/api/vectors/slow-ai")
+                                    .headers(h -> h.setBearerAuth("user.prio-holder-" + i))
+                                    .exchange()
+                                    .expectStatus().isOk()))
+                    .toList();
+
+            assertThat(slowSlotsOccupiedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // 1. P2 (free user) sending SPOOFED "X-Priority: P0_CRITICAL" must STILL be shed (503) at 70%!
+            webClient.post().uri("/api/vectors/calculateMagnitude")
+                    .headers(h -> h.setBearerAuth("free.spoof-attempt"))
+                    .header("X-Priority", "P0_CRITICAL")
+                    .exchange()
+                    .expectStatus().isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+
+            // 2. P1 (standard ROLE_USER) still passes at 7/10 (< 8)
+            webClient.post().uri("/api/vectors/calculateMagnitude")
+                    .headers(h -> h.setBearerAuth("std.paid-user"))
+                    .exchange()
+                    .expectStatus().isOk();
+
+            // 3. Fill 8th slot -> now P1 sheds (even with spoofed X-Priority), while P0 (ROLE_ADMIN) STILL passes!
+            slowSlotsOccupiedLatch = new CountDownLatch(1);
+            var eighthFuture = executor.submit(() ->
+                    webClient.post().uri("/api/vectors/slow-ai")
+                            .headers(h -> h.setBearerAuth("user.prio-holder-7"))
+                            .exchange()
+                            .expectStatus().isOk());
+            assertThat(slowSlotsOccupiedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+            webClient.post().uri("/api/vectors/calculateMagnitude")
+                    .headers(h -> h.setBearerAuth("std.paid-shed"))
+                    .header("X-Priority", "P0_CRITICAL")
+                    .exchange()
+                    .expectStatus().isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+
+            webClient.post().uri("/api/vectors/calculateMagnitude")
+                    .headers(h -> h.setBearerAuth("user.vip-enterprise"))
+                    .exchange()
+                    .expectStatus().isOk();
+
+            releaseSlowRequestsLatch.countDown();
+            for (var f : heldFutures) f.get(5, TimeUnit.SECONDS);
+            eighthFuture.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseSlowRequestsLatch.countDown();
+        }
+    }
+
     private static String mintCustomJwt(Map<String, Object> header, Map<String, Object> payload, String secret) throws Exception {
         var mapper = JsonMapper.builder().build();
         var encoder = Base64.getUrlEncoder().withoutPadding();

@@ -59,6 +59,8 @@ app:
       rtt-tolerance: ${CONCURRENCY_REST_RTT_TOLERANCE:1.5}
       window-ms: ${CONCURRENCY_REST_WINDOW_MS:500}
       retry-after-seconds: ${CONCURRENCY_REST_RETRY_AFTER_SECONDS:2}
+      p2-shed-threshold: ${CONCURRENCY_REST_P2_THRESHOLD:0.70}
+      p1-shed-threshold: ${CONCURRENCY_REST_P1_THRESHOLD:0.85}
     stream:
       initial-limit: ${CONCURRENCY_STREAM_INITIAL_LIMIT:256}
       min-limit: ${CONCURRENCY_STREAM_MIN_LIMIT:8}
@@ -66,6 +68,8 @@ app:
       rtt-tolerance: ${CONCURRENCY_STREAM_RTT_TOLERANCE:2.0}
       window-ms: ${CONCURRENCY_STREAM_WINDOW_MS:2000}
       retry-after-seconds: ${CONCURRENCY_STREAM_RETRY_AFTER_SECONDS:5}
+      p2-shed-threshold: ${CONCURRENCY_STREAM_P2_THRESHOLD:0.70}
+      p1-shed-threshold: ${CONCURRENCY_STREAM_P1_THRESHOLD:0.85}
   proxy:
     connect-timeout: ${PROXY_CONNECT_TIMEOUT:3s}
     read-timeout: ${PROXY_READ_TIMEOUT:120s}
@@ -95,7 +99,7 @@ app:
     gcp-audience: ${OUTBOUND_AUTH_GCP_AUDIENCE:}
     gcp-header: ${OUTBOUND_AUTH_GCP_HEADER:X-Serverless-Authorization}
   cors:
-    allowed-origins: ${APP_CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:4200,http://localhost:8000}
+    allowed-origins: ${APP_CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3003,http://localhost:4200}
 
 spring:
   application:
@@ -198,7 +202,7 @@ spring:
                 - SignInternalAuth
                 - name: CircuitBreaker
                   args:
-                    id: vectorStreamCircuitBreaker
+                    id: lyriaStreamCircuitBreaker
                     fallbackUri: forward:/fallback
 
             - id: lyria_read_route
@@ -214,7 +218,7 @@ spring:
                 - SignInternalAuth
                 - name: CircuitBreaker
                   args:
-                    id: vectorReadCircuitBreaker
+                    id: lyriaReadCircuitBreaker
                     fallbackUri: forward:/fallback
                     statusCodes: ["500", "502", "503", "504"]
                 - name: Retry
@@ -236,7 +240,7 @@ spring:
                 - SignInternalAuth
                 - name: CircuitBreaker
                   args:
-                    id: vectorMutationCircuitBreaker
+                    id: lyriaMutationCircuitBreaker
                     fallbackUri: forward:/fallback
                     statusCodes: ["500", "502", "503", "504"]
 
@@ -295,6 +299,15 @@ resilience4j:
       vectorStreamCircuitBreaker:
         baseConfig: default
         slowCallDurationThreshold: 90s
+      lyriaReadCircuitBreaker:
+        baseConfig: default
+        slowCallDurationThreshold: 10s
+      lyriaMutationCircuitBreaker:
+        baseConfig: default
+        slowCallDurationThreshold: 20s
+      lyriaStreamCircuitBreaker:
+        baseConfig: default
+        slowCallDurationThreshold: 90s
 
   timelimiter:
     configs:
@@ -307,6 +320,12 @@ resilience4j:
       vectorMutationCircuitBreaker:
         timeoutDuration: 30s
       vectorStreamCircuitBreaker:
+        timeoutDuration: 120s
+      lyriaReadCircuitBreaker:
+        timeoutDuration: 15s
+      lyriaMutationCircuitBreaker:
+        timeoutDuration: 30s
+      lyriaStreamCircuitBreaker:
         timeoutDuration: 120s
 
 management:
@@ -370,11 +389,12 @@ spring:
         refetch-instances-interval: 10s
         path:
           default: /actuator/health
-  # Avoid noisy failed OTLP metric pushes during offline unit tests
-  management:
-    otlp:
-      metrics:
-        export:
-          enabled: ${OTEL_METRICS_ENABLED:false}
+
+# Avoid noisy failed OTLP metric pushes during offline unit tests
+management:
+  otlp:
+    metrics:
+      export:
+        enabled: ${OTEL_METRICS_ENABLED:false}
 
 # In `docker-compose.yml`, you can set `- OTEL_METRICS_ENABLED=true` and `- OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector:4318/v1/metrics` to stream metrics into the collector locally while keeping offline `./mvnw clean test` quiet!)

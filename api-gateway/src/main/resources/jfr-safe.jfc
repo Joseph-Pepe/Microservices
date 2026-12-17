@@ -1,5 +1,5 @@
-<!-- Safe production JFR recording profile that strips environment variables and system properties (preventing `INTERNAL_AUTH_SECRET`, `REDIS_PASSWORD`, or API tokens from ever landing inside a production incident JFR dump). -->
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Safe production JFR recording profile: disables environment variables & system properties to prevent secret leakage. -->
 <configuration version="2.0" label="Gateway Secret-Safe Profiling" description="Low-overhead JFR profile with environment variables and system properties disabled to prevent secret leakage.">
   <event name="jdk.InitialEnvironmentVariable">
     <setting name="enabled">false</setting>

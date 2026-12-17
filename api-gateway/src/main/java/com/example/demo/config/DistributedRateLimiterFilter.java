@@ -233,7 +233,9 @@ public class DistributedRateLimiterFilter extends OncePerRequestFilter {
 
     private long resolveRequestCost(HttpServletRequest request) {
         String uri = request.getRequestURI();
-        if ("/api/vectors/stream".equals(uri) || uri.startsWith("/api/vectors/stream/")) {
+        if ("/api/vectors/stream".equals(uri)
+                || uri.startsWith("/api/vectors/stream/")
+                || "/api/v1/lyria/generate-stream".equals(uri)) {
             return streamRequestCost;
         }
         return 1L;

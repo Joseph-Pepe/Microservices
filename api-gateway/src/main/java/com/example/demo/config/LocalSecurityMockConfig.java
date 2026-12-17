@@ -58,12 +58,17 @@ public class LocalSecurityMockConfig {
         return token -> {
             var now = Instant.now();
             String subject = DEFAULT_TEST_SUBJECT;
-            if (token != null && (token.startsWith("user.") || token.startsWith("user:"))) {
-                String candidate = token.substring(5).trim();
-                if (!candidate.isEmpty()) {
-                    subject = candidate.length() > MAX_MOCK_SUBJECT_LENGTH
-                            ? candidate.substring(0, MAX_MOCK_SUBJECT_LENGTH)
-                            : candidate;
+            List<String> roles = List.of("ROLE_ADMIN", "ROLE_USER");
+
+            if (token != null) {
+                if (token.startsWith("user.") || token.startsWith("user:")) {
+                    subject = clampSubject(token.substring(5), DEFAULT_TEST_SUBJECT);
+                } else if (token.startsWith("std.") || token.startsWith("std:")) {
+                    subject = clampSubject(token.substring(4), "local-standard-user");
+                    roles = List.of("ROLE_USER");
+                } else if (token.startsWith("free.") || token.startsWith("free:")) {
+                    subject = clampSubject(token.substring(5), "local-free-user");
+                    roles = List.of("ROLE_FREE");
                 }
             }
 
@@ -75,12 +80,20 @@ public class LocalSecurityMockConfig {
                     Map.of(
                             "sub", subject,
                             "scope", "read write",
-                            "roles", List.of("ROLE_ADMIN", "ROLE_USER"),
+                            "roles", roles,
                             "iss", "https://local.lyriastudio.ai/",
                             "aud", List.of("https://api.lyriastudio.ai"),
                             "jti", UUID.randomUUID().toString()
                     )
             );
         };
+    }
+
+    private static String clampSubject(String raw, String fallback) {
+        String candidate = raw.trim();
+        if (candidate.isEmpty()) return fallback;
+        return candidate.length() > MAX_MOCK_SUBJECT_LENGTH
+                ? candidate.substring(0, MAX_MOCK_SUBJECT_LENGTH)
+                : candidate;
     }
 }

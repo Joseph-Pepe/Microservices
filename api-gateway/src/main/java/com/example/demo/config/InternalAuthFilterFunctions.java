@@ -13,6 +13,7 @@ import org.springframework.web.context.support.WebApplicationContextUtils;
 import org.springframework.web.servlet.function.HandlerFilterFunction;
 import org.springframework.web.servlet.function.ServerRequest;
 import org.springframework.web.servlet.function.ServerResponse;
+import org.springframework.cloud.gateway.server.mvc.common.MvcUtils;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -21,9 +22,6 @@ import java.util.List;
 import java.util.Set;
 
 public abstract class InternalAuthFilterFunctions {
-
-    private static final String GATEWAY_REQUEST_URL_ATTR =
-            "org.springframework.cloud.gateway.server.mvc.common.MvcUtils.gatewayRequestUrl";
 
     private record CachedBeans(
             ServletContext servletContext,
@@ -65,7 +63,7 @@ public abstract class InternalAuthFilterFunctions {
     }
 
     private static URI resolveTargetUri(ServerRequest request) {
-        return request.attribute(GATEWAY_REQUEST_URL_ATTR)
+        return request.attribute(MvcUtils.GATEWAY_REQUEST_URL_ATTR)
                 .filter(URI.class::isInstance)
                 .map(URI.class::cast)
                 .orElseGet(request::uri);
